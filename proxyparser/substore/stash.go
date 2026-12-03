@@ -461,6 +461,7 @@ func (p *StashProducer) Produce(proxies []Proxy, outputType string, opts *Produc
 //	  #{default-nameserver}
 //	nameserver:
 //	  #{nameserver}
+//	ipv6: false              # 源配置 dns.ipv6 为 false 时才有
 //	skip-cert-verify: true
 //	fake-ip-filter:          # 源配置有 fake-ip-filter 时用它(连同 fake-ip-range),没有才用下面的默认
 //	  - '+.stun.*.*'
@@ -494,6 +495,7 @@ func (p *StashProducer) generateFullConfig(proxies []Proxy, opts *ProduceOptions
 	var followRule bool
 	var fakeIPFilter []string
 	var fakeIPRange string
+	var dnsIPv6Off bool
 
 	if opts != nil && opts.FullConfig != nil {
 		proxyGroups = opts.FullConfig["proxy-groups"]
@@ -534,6 +536,9 @@ func (p *StashProducer) generateFullConfig(proxies []Proxy, opts *ProduceOptions
 			if r, ok := dns["fake-ip-range"].(string); ok {
 				fakeIPRange = strings.TrimSpace(r)
 			}
+			// dns.ipv6: false(不给应用返回 AAAA)Stash 同名同义(iOS 3.6 / macOS 4.3,
+			// stash.wiki/features/dns-server「IPv6 解析」),只有 false 才起作用,true / 没写都不下发。
+			dnsIPv6Off = dns["ipv6"] == false
 		}
 	}
 
@@ -788,6 +793,10 @@ func (p *StashProducer) generateFullConfig(proxies []Proxy, opts *ProduceOptions
 
 	if followRule {
 		sb.WriteString("  follow-rule: true\n")
+	}
+
+	if dnsIPv6Off {
+		sb.WriteString("  ipv6: false\n")
 	}
 
 	// nameserver-policy (keys sorted for stable output)
