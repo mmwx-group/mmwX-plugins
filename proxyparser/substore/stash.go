@@ -462,7 +462,7 @@ func (p *StashProducer) Produce(proxies []Proxy, outputType string, opts *Produc
 //	nameserver:
 //	  #{nameserver}
 //	skip-cert-verify: true
-//	fake-ip-filter:
+//	fake-ip-filter:          # 源配置有 fake-ip-filter 时用它(连同 fake-ip-range),没有才用下面的默认
 //	  - '+.stun.*.*'
 //	  - '+.stun.*.*.*'
 //	  - '+.stun.*.*.*.*'
@@ -492,6 +492,8 @@ func (p *StashProducer) generateFullConfig(proxies []Proxy, opts *ProduceOptions
 	var defaultNameserver, nameserver, proxyServerNameserver []interface{}
 	var nameserverPolicy map[string]interface{}
 	var followRule bool
+	var fakeIPFilter []string
+	var fakeIPRange string
 
 	if opts != nil && opts.FullConfig != nil {
 		proxyGroups = opts.FullConfig["proxy-groups"]
@@ -523,6 +525,15 @@ func (p *StashProducer) generateFullConfig(proxies []Proxy, opts *ProduceOptions
 			if nsp, ok := dns["nameserver-policy"].(map[string]interface{}); ok {
 				nameserverPolicy = p.expandNameserverPolicy(nsp)
 			}
+			// fake-ip-filter / fake-ip-range 原样下发(Stash 支持通配域名、geosite:、rule-set:,
+			// stash.wiki/features/dns-server)。mihomo 的 fake-ip-filter-mode: whitelist 意思相反
+			// (只有列表里的才用 fake-ip),Stash 没有这个开关,原样下发会反过来,所以这时不下发列表、用默认。
+			if mode, _ := dns["fake-ip-filter-mode"].(string); !strings.EqualFold(strings.TrimSpace(mode), "whitelist") {
+				fakeIPFilter = stashFakeIPFilterEntries(dns["fake-ip-filter"])
+			}
+			if r, ok := dns["fake-ip-range"].(string); ok {
+				fakeIPRange = strings.TrimSpace(r)
+			}
 		}
 	}
 
@@ -541,6 +552,24 @@ func (p *StashProducer) generateFullConfig(proxies []Proxy, opts *ProduceOptions
 				}
 			}
 		}
+	}
+
+	// fake-ip-filter 里 rule-set:<名字> 引用的规则集也要下发(上面只收了 rules 里用到的);
+	// 源配置里没有这个规则集的条目去掉 —— Stash 找不到引用的规则集会报错。
+	if len(fakeIPFilter) > 0 {
+		kept := fakeIPFilter[:0]
+		for _, entry := range fakeIPFilter {
+			if name, ok := strings.CutPrefix(entry, "rule-set:"); ok {
+				name = strings.TrimSpace(name)
+				if _, exists := ruleProviders[name].(map[string]interface{}); !exists && !ruleSetNames[name] {
+					logger.Info("[Stash] fake-ip-filter 引用的规则集不存在,去掉这一条", "rule_set", name)
+					continue
+				}
+				ruleSetNames[name] = true
+			}
+			kept = append(kept, entry)
+		}
+		fakeIPFilter = kept
 	}
 
 	// Build final rule-providers map for Stash. Stash 已支持 mrs 规则集,规则集按原样下发,
@@ -804,7 +833,32 @@ func (p *StashProducer) generateFullConfig(proxies []Proxy, opts *ProduceOptions
 
 	// Fixed DNS settings for Stash
 	sb.WriteString("  skip-cert-verify: true\n")
+	if fakeIPRange != "" {
+		sb.WriteString("  fake-ip-range: ")
+		sb.WriteString(fakeIPRange)
+		sb.WriteString("\n")
+	}
 	sb.WriteString("  fake-ip-filter:\n")
+	if len(fakeIPFilter) > 0 {
+		for _, entry := range fakeIPFilter {
+			sb.WriteString("    - '")
+			sb.WriteString(strings.ReplaceAll(entry, "'", "''"))
+			sb.WriteString("'\n")
+		}
+	} else {
+		writeStashDefaultFakeIPFilter(&sb)
+	}
+
+	// Write other fixed settings
+	sb.WriteString("log-level: warning\n")
+	sb.WriteString("mode: rule\n")
+
+	return sb.String()
+}
+
+// writeStashDefaultFakeIPFilter 源配置没有 fake-ip-filter(或是白名单模式)时用的默认列表:
+// STUN / 游戏主机 / 系统联网检测这类要真实 IP 的域名。
+func writeStashDefaultFakeIPFilter(sb *strings.Builder) {
 	sb.WriteString("    - '+.stun.*.*'\n")
 	sb.WriteString("    - '+.stun.*.*.*'\n")
 	sb.WriteString("    - '+.stun.*.*.*.*'\n")
@@ -816,12 +870,42 @@ func (p *StashProducer) generateFullConfig(proxies []Proxy, opts *ProduceOptions
 	sb.WriteString("    - '*.*.xboxlive.com'\n")
 	sb.WriteString("    - '*.msftncsi.com'\n")
 	sb.WriteString("    - '*.msftconnecttest.com'\n")
+}
 
-	// Write other fixed settings
-	sb.WriteString("log-level: warning\n")
-	sb.WriteString("mode: rule\n")
-
-	return sb.String()
+// stashFakeIPFilterEntries 取源配置 dns.fake-ip-filter 的条目(去空白、去空项);
+// 逗号连写的集合(geosite:cn,private / rule-set:a,b)拆成一条一个,Stash 文档只写了单个集合的写法。
+func stashFakeIPFilterEntries(raw interface{}) []string {
+	list, ok := raw.([]interface{})
+	if !ok {
+		return nil
+	}
+	var out []string
+	for _, v := range list {
+		entry, ok := v.(string)
+		if !ok {
+			continue
+		}
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		prefix := ""
+		for _, pfx := range []string{"geosite:", "rule-set:"} {
+			if strings.HasPrefix(entry, pfx) {
+				prefix = pfx
+			}
+		}
+		if prefix == "" || !strings.Contains(entry, ",") {
+			out = append(out, entry)
+			continue
+		}
+		for _, part := range strings.Split(strings.TrimPrefix(entry, prefix), ",") {
+			if part = strings.TrimSpace(part); part != "" {
+				out = append(out, prefix+part)
+			}
+		}
+	}
+	return out
 }
 
 // mergeNameservers appends values from extra nameserver lists into base, skipping duplicates.
