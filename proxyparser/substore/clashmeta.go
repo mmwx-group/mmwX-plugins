@@ -95,12 +95,9 @@ func (p *ClashMetaProducer) Produce(proxies []Proxy, outputType string, opts *Pr
 
 		// Skip if include-unsupported-proxy is not set
 		if !opts.IncludeUnsupportedProxy {
-			// Snell：对齐 Sub-Store，接受 v1–v5（仅跳过更高的未知版本；v5 需较新 mihomo 核心）
-			if proxyType == "snell" {
-				version := GetInt(proxy, "version")
-				if version > 5 {
-					continue
-				}
+			// Snell:mihomo 支持 v1–v6,v6 另有 PSK / mode / 混淆的限制(上游 e043346d,见 supportsMihomoSnell)
+			if proxyType == "snell" && !supportsMihomoSnell(proxy) {
+				continue
 			}
 
 			// Skip juicity and naive (不被 ClashMeta 支持)
@@ -258,9 +255,21 @@ func (p *ClashMetaProducer) Produce(proxies []Proxy, outputType string, opts *Pr
 			}
 
 		case "snell":
-			version := GetInt(transformed, "version")
+			// 版本写成字符串的("6")统一成数字;没写按 v1。v3 以下没有 UDP,v6 以下没有 mode(上游 e043346d)
+			version := 1
+			if raw, ok := transformed["version"]; ok && raw != nil {
+				if n, ok := snellVersion(raw); ok {
+					transformed["version"] = n
+					version = n
+				} else {
+					version = GetInt(transformed, "version")
+				}
+			}
 			if version < 3 {
 				delete(transformed, "udp")
+			}
+			if version < 6 {
+				delete(transformed, "mode")
 			}
 
 		case "vless":
@@ -464,4 +473,83 @@ func (p *ClashMetaProducer) Produce(proxies []Proxy, outputType string, opts *Pr
 	}
 
 	return sb.String(), nil
+}
+
+// supportsMihomoSnell mihomo 能不能用这个 Snell 节点(上游 e043346d supportsMihomoSnell):
+//   - version 没写按 v1,写了必须是 0–6 的整数
+//   - psk 必须有(字符串或数字)
+//   - obfs-opts.mode 只能是 shadow-tls / restls / jls;v6 以下另有 http / tls(v6 不支持这两种混淆)
+//   - v6 的 psk 要 12–255 个 UTF-8 字节,mode 只能是 default / unshaped / unsafe-raw
+func supportsMihomoSnell(proxy Proxy) bool {
+	isV6 := false
+	if raw, ok := proxy["version"]; ok && raw != nil {
+		n, ok := snellVersion(raw)
+		if !ok || n < 0 || n > 6 {
+			return false
+		}
+		isV6 = n == 6
+	}
+
+	switch proxy["psk"].(type) {
+	case string, int, int64, uint64, float64:
+	default:
+		return false
+	}
+
+	obfsMode := ""
+	if raw, ok := proxy["obfs-opts"]; ok && raw != nil {
+		obfs := xhttpAnyMap(raw)
+		if obfs == nil {
+			return false
+		}
+		obfsMode = GetAnyString(obfs, "mode")
+	}
+	switch obfsMode {
+	case "", "shadow-tls", "restls", "jls":
+	case "http", "tls":
+		if isV6 {
+			return false
+		}
+	default:
+		return false
+	}
+
+	if isV6 {
+		if n := len(GetAnyString(proxy, "psk")); n < 12 || n > 255 {
+			return false
+		}
+		if raw, ok := proxy["mode"]; ok && raw != nil {
+			mode, isString := raw.(string)
+			if !isString {
+				return false
+			}
+			switch mode {
+			case "", "default", "unshaped", "unsafe-raw":
+			default:
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// snellVersion Snell 的 version:整数,或整数写成的字符串 / 浮点数。
+func snellVersion(v interface{}) (int, bool) {
+	switch t := v.(type) {
+	case int:
+		return t, true
+	case int64:
+		return int(t), true
+	case uint64:
+		return int(t), true
+	case float64:
+		if t == float64(int(t)) {
+			return int(t), true
+		}
+	case string:
+		if n, err := strconv.Atoi(strings.TrimSpace(t)); err == nil {
+			return n, true
+		}
+	}
+	return 0, false
 }
