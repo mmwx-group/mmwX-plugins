@@ -900,7 +900,13 @@ func (p *LoonProducer) hysteria2(proxy Proxy) (string, error) {
 		result.Append(fmt.Sprintf(",download-bandwidth=%s", matches))
 	}
 
-	result.AppendIfPresent(",ecn=%v", "ecn")
+	// ecn 归一成 true / false(上游 8edb26fe):Surge 的 on / off / auto 里 auto 在 Loon 没有对应,不输出
+	switch proxy["ecn"] {
+	case true, "true", "on":
+		result.Append(",ecn=true")
+	case false, "false", "off":
+		result.Append(",ecn=false")
+	}
 
 	// 端口跳跃（对齐 Sub-Store）
 	if IsPresent(proxy, "ports") {
