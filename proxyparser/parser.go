@@ -247,8 +247,8 @@ func parseVmessURL(uri string) (map[string]any, error) {
 		node["alpn"] = strings.Split(alpn, ",")
 	}
 
-	// Client Fingerprint
-	if fp := getString(config, "fp", ""); fp != "" {
+	// Client Fingerprint(client-fingerprint 是别名,上游 eb8c97a2)
+	if fp := getString(config, "fp", getString(config, "client-fingerprint", "")); fp != "" {
 		node["client-fingerprint"] = fp
 	}
 	for _, key := range certFingerprintAliases {
@@ -283,16 +283,21 @@ func parseVmessURL(uri string) (map[string]any, error) {
 		node["ws-opts"] = wsOpts
 	}
 
-	// HTTP/2
+	// HTTPUpgrade → ws + v2ray-http-upgrade(见 httpUpgradeWSOpts)
+	if network == "httpupgrade" {
+		node["network"] = "ws"
+		node["ws-opts"] = httpUpgradeWSOpts(
+			safeDecodeURIComponent(getString(config, "path", "/")),
+			safeDecodeURIComponent(getString(config, "host", "")),
+			getString(config, "ed", ""))
+	}
+
+	// HTTP/2:host 可以逗号分隔写多个(V2RayN 的写法),拆成列表(上游 9404971f)
 	if network == "h2" {
 		h2Opts := map[string]any{
 			"path": safeDecodeURIComponent(getString(config, "path", "/")),
 		}
-		if host := getString(config, "host", ""); host != "" {
-			h2Opts["host"] = []string{safeDecodeURIComponent(host)}
-		} else {
-			h2Opts["host"] = []string{}
-		}
+		h2Opts["host"] = splitHostList(safeDecodeURIComponent(getString(config, "host", "")))
 		node["h2-opts"] = h2Opts
 	}
 
@@ -441,9 +446,90 @@ func parseShadowsocksURL(uri string) (map[string]any, error) {
 				}
 			}
 		}
+		applySSTransport(node, queryParams)
 	}
 
 	return node, nil
+}
+
+// applySSTransport 读 SS 链接里 Xray 写法的传输层与 TLS / REALITY 参数(type / security / sni / fp / alpn /
+// pbk / sid / spx / mode / extra),写法对齐上游 Sub-Store 的 URI_SS 与本包 URI 产出器的 encodeShadowsocks。
+// 原来一个都不读,产出器写出去的这些参数导回来全丢。只写链接里出现了的字段。
+//
+// extra 只在 XHTTP 传输或 REALITY 时有意义,原样存进 _extra(上游 d8fc0e69);
+// 与上游不同,REALITY 不要求同时写了 type(本包产出器在 TCP 传输时不写 type)。
+func applySSTransport(node map[string]any, params map[string]string) {
+	security := params["security"]
+	if security != "" && security != "none" {
+		node["tls"] = true
+	}
+	if scv, _ := skipCertVerify(params); scv {
+		node["skip-cert-verify"] = true
+	}
+	if sni := firstNonEmpty(params, "sni", "peer"); sni != "" {
+		node["sni"] = sni
+	}
+	if fp := params["fp"]; fp != "" {
+		if _, exists := node["client-fingerprint"]; !exists {
+			node["client-fingerprint"] = fp
+		}
+	}
+	if alpn := params["alpn"]; alpn != "" {
+		node["alpn"] = strings.Split(alpn, ",")
+	}
+
+	network := params["type"]
+	switch network {
+	case "":
+	case "httpupgrade":
+		node["network"] = "ws"
+		node["ws-opts"] = httpUpgradeWSOpts(params["path"], params["host"], params["ed"])
+	case "grpc":
+		node["network"] = network
+		grpcOpts := map[string]any{}
+		if v := params["serviceName"]; v != "" {
+			grpcOpts["grpc-service-name"] = v
+		}
+		if v := params["mode"]; v != "" {
+			grpcOpts["_grpc-type"] = v
+		}
+		if v := params["authority"]; v != "" {
+			grpcOpts["_grpc-authority"] = v
+		}
+		node["grpc-opts"] = grpcOpts
+	default:
+		node["network"] = network
+		opts := map[string]any{}
+		if path := params["path"]; path != "" {
+			opts["path"] = path
+		}
+		if host := params["host"]; host != "" {
+			opts["headers"] = map[string]string{"Host": host}
+		}
+		if len(opts) > 0 {
+			node[network+"-opts"] = opts
+		}
+	}
+
+	if security == "reality" {
+		realityOpts := map[string]any{}
+		if v := params["pbk"]; v != "" {
+			realityOpts["public-key"] = v
+		}
+		if v := params["sid"]; v != "" {
+			realityOpts["short-id"] = v
+		}
+		if v := params["spx"]; v != "" {
+			realityOpts["spider-x"] = v
+		}
+		node["reality-opts"] = realityOpts
+		if v := params["mode"]; v != "" && network != "grpc" {
+			node["_mode"] = v
+		}
+	}
+	if extra := params["extra"]; extra != "" && (network == "xhttp" || security == "reality") {
+		node["_extra"] = extra
+	}
 }
 
 // parseSSPlugin parses SS plugin string
@@ -790,6 +876,10 @@ func parseTrojanURL(uri string) (map[string]any, error) {
 		}
 		applyWSEarlyData(wsOpts, queryParams)
 		node["ws-opts"] = wsOpts
+	} else if network == "httpupgrade" {
+		// HTTPUpgrade → ws + v2ray-http-upgrade(见 httpUpgradeWSOpts)
+		node["network"] = "ws"
+		node["ws-opts"] = httpUpgradeWSOpts(queryParams["path"], queryParams["host"], queryParams["ed"])
 	} else if network == "grpc" {
 		node["grpc-opts"] = map[string]any{
 			"grpc-service-name": safeDecodeURIComponent(queryParams["serviceName"]),
@@ -815,8 +905,8 @@ func parseTrojanURL(uri string) (map[string]any, error) {
 		node["alpn"] = strings.Split(alpn, ",")
 	}
 
-	// Fingerprint
-	if fp := queryParams["fp"]; fp != "" {
+	// Fingerprint(client-fingerprint 是别名,上游 eb8c97a2)
+	if fp := firstNonEmpty(queryParams, "fp", "client-fingerprint"); fp != "" {
 		node["client-fingerprint"] = fp
 	}
 
@@ -833,13 +923,15 @@ func parseTrojanURL(uri string) (map[string]any, error) {
 // parseVlessURL parses vless:// URL
 func parseVlessURL(uri string) (map[string]any, error) {
 	content := strings.TrimPrefix(uri, "vless://")
-	name := "VLESS Node"
+	name := ""
+	hasName := false
 	mainPart := content
 
 	// Extract name
 	if idx := strings.LastIndex(content, "#"); idx != -1 {
 		mainPart = content[:idx]
 		name, _ = url.QueryUnescape(content[idx+1:])
+		hasName = true
 	}
 
 	// Extract query params
@@ -852,23 +944,64 @@ func parseVlessURL(uri string) (map[string]any, error) {
 
 	// Parse uuid@server:port
 	atIdx := strings.LastIndex(mainPart, "@")
+	// Shadowrocket 的非标写法:地址整段 base64(「加密方式:uuid@服务器:端口」),参数照常跟在 ? 后面
+	hasBase64Address := false
 	if atIdx == -1 {
-		return nil, fmt.Errorf("invalid vless url: missing @")
+		decoded, err := base64DecodeURLSafe(unescapeKeepPlus(mainPart))
+		if err != nil || !strings.Contains(decoded, "@") {
+			return nil, fmt.Errorf("invalid vless url: missing @")
+		}
+		hasBase64Address = true
+		mainPart = strings.TrimSuffix(decoded, "/")
+		atIdx = strings.LastIndex(mainPart, "@")
 	}
 
 	uuid := mainPart[:atIdx]
+	if hasBase64Address {
+		// 去掉前面的加密方式(none:)
+		if _, after, ok := strings.Cut(uuid, ":"); ok {
+			uuid = after
+		}
+	}
 	serverPart := mainPart[atIdx+1:]
 
 	server, port := parseServerPortWithDefault(serverPart, 443)
 
+	// 没有 #名字 时用 remarks / remark(Shadowrocket)
+	if !hasName {
+		name = firstNonEmpty(queryParams, "remarks", "remark")
+		if name == "" {
+			name = "VLESS Node"
+		}
+	}
+
 	security := queryParams["security"]
+	_, hasSecurity := queryParams["security"]
 	if security == "" {
 		security = "none"
+	}
+	// 带了公钥就是 REALITY(Shadowrocket 的链接常常不写 security)
+	isReality := security == "reality" || firstNonEmpty(queryParams, "pbk", "public-key") != ""
+	tlsEnabled := security == "tls" || isReality
+	// Shadowrocket 的老写法 tls=1:base64 地址,或没写 security 时才认(上游 1028246d)
+	if legacyTLSFlag(queryParams["tls"]) && (hasBase64Address || !hasSecurity) {
+		tlsEnabled = true
 	}
 
 	encryption := queryParams["encryption"]
 	if encryption == "" {
 		encryption = "none"
+	}
+
+	// flow 没写时认 Shadowrocket 的 xtls=1 / 2
+	flow := queryParams["flow"]
+	if flow == "" {
+		switch queryParams["xtls"] {
+		case "1":
+			flow = "xtls-rprx-direct"
+		case "2":
+			flow = "xtls-rprx-vision"
+		}
 	}
 
 	node := map[string]any{
@@ -878,21 +1011,45 @@ func parseVlessURL(uri string) (map[string]any, error) {
 		"port":       port,
 		"uuid":       uuid,
 		"udp":        true,
-		"tls":        security == "tls" || security == "reality",
-		"flow":       queryParams["flow"],
+		"tls":        tlsEnabled,
+		"flow":       flow,
 		"encryption": encryption,
 	}
 
 	// Network
 	network := queryParams["type"]
+	// Shadowrocket 的老写法:不写 type,传输写在 obfs 里(websocket / grpc / none …)
 	if network == "" {
+		if obfs := queryParams["obfs"]; obfs != "" && obfs != "none" {
+			network = obfs
+		}
+	}
+	switch network {
+	case "":
 		network = "tcp"
+	case "websocket":
+		network = "ws"
+	case "splithttp":
+		// SplitHTTP 是 XHTTP 的旧名(上游 a032bc1e)
+		network = "xhttp"
+	}
+	httpUpgrade := network == "httpupgrade"
+	if httpUpgrade {
+		// mihomo 没有 httpupgrade 这种 network,写成 ws + v2ray-http-upgrade
+		network = "ws"
 	}
 	node["network"] = network
 
-	// SNI/Servername (支持显式空字符串)
+	// SNI/Servername (支持显式空字符串);Shadowrocket 写 peer
 	if sni, ok := queryParams["sni"]; ok {
 		node["servername"] = safeDecodeURIComponent(sni)
+	} else if peer := queryParams["peer"]; peer != "" {
+		node["servername"] = safeDecodeURIComponent(peer)
+	}
+
+	// 客户端指纹:TLS 与 REALITY 都读;client-fingerprint / fingerprint 是别名(上游 eb8c97a2 / 1028246d)
+	if fp := firstNonEmpty(queryParams, "fp", "client-fingerprint", "fingerprint"); fp != "" {
+		node["client-fingerprint"] = fp
 	}
 
 	// Skip cert verify（统一别名）
@@ -902,8 +1059,11 @@ func parseVlessURL(uri string) (map[string]any, error) {
 		node["tls-fingerprint"] = pin
 	}
 
+	// 传输层 Host:host= 优先;Shadowrocket 写 obfsParam,可能是 JSON 写的整组请求头
+	host, extraHeaders := vlessTransportHost(queryParams)
+
 	// Reality
-	if security == "reality" {
+	if isReality {
 		node["skip-cert-verify"] = true
 		realityOpts := map[string]any{}
 		if pbk := firstNonEmpty(queryParams, "pbk", "public-key"); pbk != "" {
@@ -923,24 +1083,29 @@ func parseVlessURL(uri string) (map[string]any, error) {
 			realityOpts["spider-x"] = spx
 		}
 		node["reality-opts"] = realityOpts
-		if fp := queryParams["fp"]; fp != "" {
-			node["client-fingerprint"] = fp
-		}
 	}
 
 	// Transport options
-	if network == "ws" {
+	if httpUpgrade {
+		wsOpts := httpUpgradeWSOpts(queryParams["path"], host, queryParams["ed"])
+		if eh := queryParams["eh"]; eh != "" {
+			wsOpts["early-data-header-name"] = eh
+		}
+		mergeHeaders(wsOpts, extraHeaders)
+		node["ws-opts"] = wsOpts
+	} else if network == "ws" {
 		wsOpts := map[string]any{
 			"path": safeDecodeURIComponent(queryParams["path"]),
 		}
 		if wsOpts["path"] == "" {
 			wsOpts["path"] = "/"
 		}
-		if host := queryParams["host"]; host != "" {
+		if host != "" {
 			wsOpts["headers"] = map[string]string{"Host": safeDecodeURIComponent(host)}
 		} else {
 			wsOpts["headers"] = map[string]string{}
 		}
+		mergeHeaders(wsOpts, extraHeaders)
 		applyWSEarlyData(wsOpts, queryParams)
 		node["ws-opts"] = wsOpts
 	} else if network == "grpc" {
@@ -967,11 +1132,8 @@ func parseVlessURL(uri string) (map[string]any, error) {
 		if h2Opts["path"] == "" {
 			h2Opts["path"] = "/"
 		}
-		if host := queryParams["host"]; host != "" {
-			h2Opts["host"] = []string{safeDecodeURIComponent(host)}
-		} else {
-			h2Opts["host"] = []string{}
-		}
+		// h2 的 host 可以逗号分隔写多个(与 V2RayN VMess 一致)
+		h2Opts["host"] = splitHostList(safeDecodeURIComponent(host))
 		node["h2-opts"] = h2Opts
 	} else if network == "xhttp" {
 		node["network"] = "xhttp"
@@ -981,13 +1143,14 @@ func parseVlessURL(uri string) (map[string]any, error) {
 		if xhttpOpts["path"] == "" {
 			xhttpOpts["path"] = "/"
 		}
-		if host := queryParams["host"]; host != "" {
+		if host != "" {
 			// mihomo 的 xhttp 只认 xhttp-opts.host(headers 里的 Host 不生效);headers.Host 留给旧的读法
 			xhttpOpts["host"] = safeDecodeURIComponent(host)
 			xhttpOpts["headers"] = map[string]string{"Host": safeDecodeURIComponent(host)}
 		} else {
 			xhttpOpts["headers"] = map[string]string{}
 		}
+		mergeHeaders(xhttpOpts, extraHeaders)
 		if mode := queryParams["mode"]; mode != "" {
 			node["mode"] = mode
 			xhttpOpts["mode"] = mode // mihomo 只读 xhttp-opts.mode
@@ -1018,6 +1181,60 @@ func parseVlessURL(uri string) (map[string]any, error) {
 	setFinalmask(node, queryParams["fm"])
 
 	return node, nil
+}
+
+// legacyTLSFlag Shadowrocket 的 tls= 参数,写法与上游的 /TRUE|1/i 一致。
+func legacyTLSFlag(v string) bool {
+	return strings.Contains(strings.ToUpper(v), "TRUE") || strings.Contains(v, "1")
+}
+
+// vlessTransportHost 取传输层的 Host:host= 优先(写了空值也算写了);没有就看 Shadowrocket 的 obfsParam ——
+// 可能就是 Host,也可能是 JSON 写的整组请求头({"Host":"…","User-Agent":"…"}),Host 以外的请求头另外返回。
+func vlessTransportHost(params map[string]string) (string, map[string]string) {
+	if host, ok := params["host"]; ok {
+		return host, nil
+	}
+	obfsParam := params["obfsParam"]
+	if obfsParam == "" {
+		return "", nil
+	}
+	var headers map[string]any
+	if err := json.Unmarshal([]byte(obfsParam), &headers); err != nil || headers == nil {
+		return obfsParam, nil
+	}
+	host := ""
+	extra := map[string]string{}
+	for k, v := range headers {
+		s, ok := v.(string)
+		if !ok {
+			continue
+		}
+		if strings.EqualFold(k, "host") {
+			if host == "" || k == "Host" {
+				host = s
+			}
+			continue
+		}
+		extra[k] = s
+	}
+	return host, extra
+}
+
+// mergeHeaders 把额外的请求头并进 opts.headers(已有的不覆盖)。
+func mergeHeaders(opts map[string]any, extra map[string]string) {
+	if len(extra) == 0 {
+		return
+	}
+	headers, _ := opts["headers"].(map[string]string)
+	if headers == nil {
+		headers = map[string]string{}
+	}
+	for k, v := range extra {
+		if _, exists := headers[k]; !exists {
+			headers[k] = v
+		}
+	}
+	opts["headers"] = headers
 }
 
 // setFinalmask 存 Xray finalmask(URI 的 fm=):JSON 对象就存对象,解析不了或不是对象就原样存字符串(上游 18dfe4c0)。
@@ -1638,7 +1855,9 @@ func parseHTTPURL(uri string) (map[string]any, error) {
 		name, _ = url.QueryUnescape(content[idx+1:])
 	}
 
+	var queryParams map[string]string
 	if idx := strings.Index(mainPart, "?"); idx != -1 {
+		queryParams = parseQueryParams(mainPart[idx+1:])
 		mainPart = mainPart[:idx]
 	}
 
@@ -1678,6 +1897,10 @@ func parseHTTPURL(uri string) (map[string]any, error) {
 	}
 	if isTLS {
 		node["tls"] = true
+		// https:// 的客户端指纹:fp= 或 client-fingerprint=(上游 eb8c97a2,只在 TLS 时读)
+		if fp := firstNonEmpty(queryParams, "fp", "client-fingerprint"); fp != "" {
+			node["client-fingerprint"] = fp
+		}
 	}
 	return node, nil
 }
@@ -1755,6 +1978,20 @@ func parseNaiveURL(uri string) (map[string]any, error) {
 //	  - **端口在 query 里**,host 段只有地址 —— 按老写法解析出来端口是 0,节点连不上
 //	  - 传输协议叫 protocol,不叫 transport
 func parseMieruURL(uri string) (map[string]any, error) {
+	nodes, err := parseMieruURLAll(uri)
+	if err != nil {
+		return nil, err
+	}
+	return nodes[0], nil
+}
+
+// parseMieruURLAll 解析 mieru:// / mierus://,链接里的每组端口 / 协议各出一个节点。
+//
+// 官方简单链接的 port / protocol 可以重复出现、按顺序一一配对(一个 profile 绑多个端口)。
+// 上游 Sub-Store(a86bbca9)拆成多个节点,名字写成「名字:端口/协议」,任一组不合法整条链接作废;
+// 这里一样。原来按 map 读参数,多组时只剩最后一组。Parse 只能返回一个节点,取第一组;
+// ParseSubscription 全部拆开。host 段带了端口、或 query 里只有一个 port 时仍是单个节点,写法同前。
+func parseMieruURLAll(uri string) ([]map[string]any, error) {
 	content := strings.TrimPrefix(strings.TrimPrefix(uri, "mierus://"), "mieru://")
 	name := ""
 	mainPart := content
@@ -1764,10 +2001,15 @@ func parseMieruURL(uri string) (map[string]any, error) {
 		name, _ = url.QueryUnescape(content[idx+1:])
 	}
 
-	var queryParams map[string]string
+	var values map[string][]string
 	if idx := strings.Index(mainPart, "?"); idx != -1 {
-		queryParams = parseQueryParams(mainPart[idx+1:])
+		values = parseQueryValues(mainPart[idx+1:])
 		mainPart = mainPart[:idx]
+	}
+	// 同名参数取第一个(以前取最后一个)
+	queryParams := make(map[string]string, len(values))
+	for k, v := range values {
+		queryParams[k] = v[0]
 	}
 	mainPart = strings.TrimSuffix(mainPart, "/")
 
@@ -1776,28 +2018,52 @@ func parseMieruURL(uri string) (map[string]any, error) {
 		return nil, fmt.Errorf("invalid mieru url: missing @")
 	}
 
-	authPart := unescapeKeepPlus(mainPart[:atIdx])
+	authPart := mainPart[:atIdx]
 	serverPart := mainPart[atIdx+1:]
 	server, port := parseServerPortWithDefault(serverPart, 0)
-	// host 段没带端口时从 query 取 —— 官方导出的链接就是这么写的。
-	// host 段带了就以它为准:那是更具体的写法,不该被 query 覆盖。
-	portRange := queryParams["port-range"]
-	if port == 0 {
-		qp := queryParams["port"]
-		if v, err := strconv.Atoi(qp); err == nil && v > 0 && v < 65536 {
-			port = v
-		} else if lo, hi, ok := strings.Cut(qp, "-"); ok {
+
+	// transport 只有 TCP / UDP 两个合法值(下游按它决定 xray 入站网络类型),一律转大写
+	// (上游 b711e331:Shadowrocket 写小写的 tcp)。官方链接里叫 protocol,社区写法叫 transport,
+	// 都写了以 protocol 为准(与上游一致)。原先的 handshake-mode 兜底是错的 ——
+	// HANDSHAKE_NO_WAIT 之类根本不是传输方式,塞进去等于写了个无效值。
+	var bindings []mieruBinding
+	ports := values["port"]
+	if port == 0 && len(ports) > 1 {
+		protocols := values["protocol"]
+		if len(protocols) == 0 {
+			protocols = values["transport"]
+		}
+		if len(protocols) != len(ports) {
+			return nil, fmt.Errorf("invalid mieru url: %d 个 port 对 %d 个 protocol", len(ports), len(protocols))
+		}
+		for i, raw := range ports {
+			p, r, ok := mieruQueryPort(raw)
+			transport := strings.ToUpper(strings.TrimSpace(protocols[i]))
+			if !ok || (transport != "TCP" && transport != "UDP") {
+				return nil, fmt.Errorf("invalid mieru url: 端口绑定 %s/%s 不合法", raw, protocols[i])
+			}
+			bindings = append(bindings, mieruBinding{raw: raw, port: p, portRange: r, transport: transport})
+		}
+	} else {
+		// host 段没带端口时从 query 取 —— 官方导出的链接就是这么写的。
+		// host 段带了就以它为准:那是更具体的写法,不该被 query 覆盖。
+		portRange := queryParams["port-range"]
+		if port == 0 {
 			// 官方简单链接的 port 也可以是端口范围:节点端口取第一个,范围放进 port-range
-			if a, aerr := strconv.Atoi(lo); aerr == nil && a > 0 && a < 65536 {
-				if b, berr := strconv.Atoi(hi); berr == nil && b > a && b < 65536 {
-					port = a
-					if portRange == "" {
-						portRange = qp
-					}
+			if p, r, ok := mieruQueryPort(queryParams["port"]); ok {
+				port = p
+				if portRange == "" {
+					portRange = r
 				}
 			}
 		}
+		transport := strings.ToUpper(firstNonEmpty(queryParams, "protocol", "transport"))
+		if transport == "" {
+			transport = "TCP"
+		}
+		bindings = []mieruBinding{{port: port, portRange: portRange, transport: transport}}
 	}
+
 	// 官方简单链接没有 #名字,profile 就是名字。
 	if name == "" {
 		name = queryParams["profile"]
@@ -1806,62 +2072,104 @@ func parseMieruURL(uri string) (map[string]any, error) {
 		name = "Mieru Node"
 	}
 
+	// 先按第一个 ':' 切再各自解 %XX:用户名里的 ':' 编码成 %3A(url.UserPassword 就这么写),
+	// 先解码再切会切错(上游同样是先切后解)
 	var username, password string
-	if colonIdx := strings.Index(authPart, ":"); colonIdx != -1 {
-		username = authPart[:colonIdx]
-		password = authPart[colonIdx+1:]
+	if user, pass, ok := strings.Cut(authPart, ":"); ok {
+		username = unescapeKeepPlus(user)
+		password = unescapeKeepPlus(pass)
 	} else {
-		username = authPart
+		username = unescapeKeepPlus(authPart)
 	}
 
-	node := map[string]any{
-		"name":     name,
-		"type":     "mieru",
-		"server":   server,
-		"port":     port,
-		"username": username,
-		"password": password,
-	}
-
-	// transport 只有 TCP / UDP 两个合法值(下游按它决定 xray 入站网络类型)。
-	// 官方链接里叫 protocol;原先的 handshake-mode 兜底是错的 ——
-	// HANDSHAKE_NO_WAIT 之类根本不是传输方式,塞进去等于写了个无效值。
-	switch {
-	case queryParams["transport"] != "":
-		node["transport"] = queryParams["transport"]
-	case queryParams["protocol"] != "":
-		node["transport"] = queryParams["protocol"]
-	default:
-		node["transport"] = "TCP"
-	}
-
-	if v := queryParams["multiplexing"]; v != "" {
-		node["multiplexing"] = v
-	} else {
-		node["multiplexing"] = "MULTIPLEXING_LOW"
-	}
-
-	if v := queryParams["mtu"]; v != "" {
-		if mtu, err := strconv.Atoi(v); err == nil {
-			node["mtu"] = mtu
+	nodes := make([]map[string]any, 0, len(bindings))
+	for _, b := range bindings {
+		node := map[string]any{
+			"name":      name,
+			"type":      "mieru",
+			"server":    server,
+			"port":      b.port,
+			"username":  username,
+			"password":  password,
+			"transport": b.transport,
 		}
-	}
-	if portRange != "" {
-		node["port-range"] = portRange
-	}
-	if v := queryParams["traffic-pattern"]; v != "" {
-		node["traffic-pattern"] = v
-	}
-	if v := queryParams["handshake-mode"]; v != "" {
-		node["handshake-mode"] = v
-	}
-	// mieru 本身支持 UDP over TCP,但 mihomo 要节点上显式写 udp: true 才会把 UDP 流量交给它
-	// (iluobei/miaomiaowu#130)。和 vmess / trojan 等协议一样默认打开;链接里明确写了
-	// udp=0 / udp=false 才关。官方简单链接没有这个参数,是社区写法。
-	udpParam := strings.ToLower(queryParams["udp"])
-	node["udp"] = udpParam != "0" && udpParam != "false"
+		if len(bindings) > 1 {
+			node["name"] = fmt.Sprintf("%s:%s/%s", name, b.raw, b.transport)
+		}
 
-	return node, nil
+		if v := queryParams["multiplexing"]; v != "" {
+			node["multiplexing"] = v
+		} else {
+			node["multiplexing"] = "MULTIPLEXING_LOW"
+		}
+
+		if v := queryParams["mtu"]; v != "" {
+			if mtu, err := strconv.Atoi(v); err == nil {
+				node["mtu"] = mtu
+			}
+		}
+		if b.portRange != "" {
+			node["port-range"] = b.portRange
+		}
+		if v := queryParams["traffic-pattern"]; v != "" {
+			node["traffic-pattern"] = v
+		}
+		if v := queryParams["handshake-mode"]; v != "" {
+			node["handshake-mode"] = v
+		}
+		// mieru 本身支持 UDP over TCP,但 mihomo 要节点上显式写 udp: true 才会把 UDP 流量交给它
+		// (iluobei/miaomiaowu#130)。和 vmess / trojan 等协议一样默认打开;链接里明确写了
+		// udp=0 / udp=false 才关。官方简单链接没有这个参数,是社区写法。
+		udpParam := strings.ToLower(queryParams["udp"])
+		node["udp"] = udpParam != "0" && udpParam != "false"
+		nodes = append(nodes, node)
+	}
+	return nodes, nil
+}
+
+// mieruBinding mierus:// 的一组端口绑定(raw 是链接里的原始写法,拼名字用)。
+type mieruBinding struct {
+	raw       string
+	port      int
+	portRange string
+	transport string
+}
+
+var mieruPortRe = regexp.MustCompile(`^\d+(-\d+)?$`)
+
+// mieruQueryPort query 里的 port:单个端口,或「起-止」端口范围(节点端口取起点,范围另存进 port-range)。
+func mieruQueryPort(raw string) (port int, portRange string, ok bool) {
+	if !mieruPortRe.MatchString(raw) {
+		return 0, "", false
+	}
+	lo, hi, isRange := strings.Cut(raw, "-")
+	a, _ := strconv.Atoi(lo)
+	if a <= 0 || a > 65535 {
+		return 0, "", false
+	}
+	if !isRange {
+		return a, "", true
+	}
+	b, _ := strconv.Atoi(hi)
+	if b < a || b > 65535 {
+		return 0, "", false
+	}
+	return a, raw, true
+}
+
+// parseQueryValues 同 parseQueryParams,但保留同名参数的全部取值(按出现顺序)。
+func parseQueryValues(query string) map[string][]string {
+	values := make(map[string][]string)
+	for _, pair := range strings.Split(query, "&") {
+		if pair == "" {
+			continue
+		}
+		k, v, _ := strings.Cut(pair, "=")
+		key, _ := url.QueryUnescape(k)
+		value, _ := url.QueryUnescape(v)
+		values[key] = append(values[key], value)
+	}
+	return values
 }
 
 func parseSnellURL(uri string) (map[string]any, error) {
@@ -1964,6 +2272,19 @@ func Parse(uri string) (map[string]any, error) {
 	}
 }
 
+// parseAll 同 Parse,但一条链接可以出多个节点(目前只有 mierus:// 的多端口绑定)。
+func parseAll(uri string) ([]map[string]any, error) {
+	uri = strings.TrimSpace(uri)
+	if strings.HasPrefix(uri, "mieru://") || strings.HasPrefix(uri, "mierus://") {
+		return parseMieruURLAll(uri)
+	}
+	node, err := Parse(uri)
+	if err != nil {
+		return nil, err
+	}
+	return []map[string]any{node}, nil
+}
+
 // ParseSubscription parses v2ray format subscription content (base64 encoded URIs)
 // Returns a list of Clash format proxies
 func ParseSubscription(content string) ([]map[string]any, error) {
@@ -1985,11 +2306,11 @@ func ParseSubscription(content string) ([]map[string]any, error) {
 		}
 
 		if strings.Contains(line, "://") {
-			proxy, err := Parse(line)
+			nodes, err := parseAll(line)
 			if err != nil {
 				continue
 			}
-			proxies = append(proxies, proxy)
+			proxies = append(proxies, nodes...)
 			continue
 		}
 
@@ -2018,6 +2339,17 @@ func applyWSEarlyData(wsOpts map[string]any, params map[string]string) {
 		}
 		wsOpts["early-data-header-name"] = hdr
 	}
+}
+
+// splitHostList 把逗号分隔的 host 拆成列表(去空白、去空项);没有时返回空列表。
+func splitHostList(host string) []string {
+	hosts := []string{}
+	for _, h := range strings.Split(host, ",") {
+		if h = strings.TrimSpace(h); h != "" {
+			hosts = append(hosts, h)
+		}
+	}
+	return hosts
 }
 
 func getString(m map[string]any, key string, defaultVal string) string {

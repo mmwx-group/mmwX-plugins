@@ -338,7 +338,25 @@ func (p *ClashMetaProducer) Produce(proxies []Proxy, outputType string, opts *Pr
 			}
 
 			path := GetString(wsOpts, "path")
-			if path != "" {
+			if GetBool(wsOpts, "v2ray-http-upgrade") {
+				// HTTPUpgrade:path 里的 ?ed= 换成 v2ray-http-upgrade-fast-open,ws 的早数据字段
+				// (max-early-data / early-data-header-name)mihomo 的 HTTPUpgrade 不用,删掉;
+				// 内部字段 _v2ray-http-upgrade-ed 对外输出时删掉(上游 normalizeWebSocketEarlyDataPath /
+				// deleteHttpUpgradeEarlyDataMetadata)。复制一份再改,不动调用方的节点。
+				cp := make(map[string]interface{}, len(wsOpts))
+				for k, v := range wsOpts {
+					cp[k] = v
+				}
+				wsOpts = cp
+				transformed["ws-opts"] = wsOpts
+				if path == "" {
+					wsOpts["path"] = "/"
+				}
+				normalizeWsEarlyDataPath(wsOpts)
+				if outputType != "internal" {
+					delete(wsOpts, "_v2ray-http-upgrade-ed")
+				}
+			} else if path != "" {
 				// Extract early data from path
 				re := regexp.MustCompile(`^(.*?)(?:\?ed=(\d+))?$`)
 				matches := re.FindStringSubmatch(path)

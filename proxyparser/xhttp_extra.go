@@ -123,9 +123,40 @@ func applyXHTTPSettings(opts map[string]any, xs map[string]any) {
 			opts[mihomo] = s
 		}
 	}
+	if n, ok := xhttpReceiveWindow(xs["maxReceiveBufferPerStream"]); ok {
+		opts["max-receive-buffer-per-stream"] = n
+	}
 	if reuse := xhttpExtraReuse(xs["xmux"]); reuse != nil {
 		opts["reuse-settings"] = reuse
 	}
+}
+
+// xhttpReceiveWindow maxReceiveBufferPerStream(每条流的接收缓冲,字节)→ mihomo 的
+// max-receive-buffer-per-stream:非负整数(数字或数字字符串),不超过 2147483647,0 也合法(上游 731d424c)。
+func xhttpReceiveWindow(v any) (int, bool) {
+	var n int64
+	switch t := v.(type) {
+	case float64:
+		if t != float64(int64(t)) {
+			return 0, false
+		}
+		n = int64(t)
+	case string:
+		s := strings.TrimPrefix(strings.TrimSpace(t), "+")
+		if s == "" || strings.Trim(s, "0123456789") != "" {
+			return 0, false
+		}
+		var err error
+		if n, err = strconv.ParseInt(s, 10, 64); err != nil {
+			return 0, false
+		}
+	default:
+		return 0, false
+	}
+	if n < 0 || n > 2147483647 {
+		return 0, false
+	}
+	return int(n), true
 }
 
 // xhttpExtraDownload Xray 的 downloadSettings(一整份 streamSettings)→ mihomo 的 download-settings。
@@ -217,6 +248,16 @@ func xhttpExtraDownload(dl map[string]any) map[string]any {
 		}
 		if reuse := xhttpExtraReuse(xmux); reuse != nil {
 			ds["reuse-settings"] = reuse
+		}
+		// 接收缓冲同理,extra 里写的优先
+		window, ok := xhttpReceiveWindow(xs["maxReceiveBufferPerStream"])
+		if inner, isMap := xs["extra"].(map[string]any); isMap {
+			if n, innerOK := xhttpReceiveWindow(inner["maxReceiveBufferPerStream"]); innerOK {
+				window, ok = n, true
+			}
+		}
+		if ok {
+			ds["max-receive-buffer-per-stream"] = window
 		}
 	}
 	return ds

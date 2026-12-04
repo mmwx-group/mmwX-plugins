@@ -196,10 +196,50 @@ func xhttpExtraFields(opts map[string]interface{}) map[string]interface{} {
 			out[f.xray] = val
 		}
 	}
+	if n, ok := xhttpReceiveWindow(opts["max-receive-buffer-per-stream"]); ok {
+		out["maxReceiveBufferPerStream"] = n
+	}
 	if xmux := xhttpXmux(opts["reuse-settings"]); xmux != nil {
 		out["xmux"] = xmux
 	}
 	return out
+}
+
+// xhttpReceiveWindow max-receive-buffer-per-stream(mihomo,每条流的接收缓冲字节数)→ Xray 的
+// maxReceiveBufferPerStream:非负整数,不超过 2147483647,0 也照写(上游 731d424c)。
+func xhttpReceiveWindow(v interface{}) (int64, bool) {
+	var n int64
+	switch t := v.(type) {
+	case int:
+		n = int64(t)
+	case int64:
+		n = t
+	case uint64:
+		if t > 2147483647 {
+			return 0, false
+		}
+		n = int64(t)
+	case float64:
+		if t != float64(int64(t)) {
+			return 0, false
+		}
+		n = int64(t)
+	case string:
+		s := strings.TrimPrefix(strings.TrimSpace(t), "+")
+		if s == "" || strings.Trim(s, "0123456789") != "" {
+			return 0, false
+		}
+		var err error
+		if n, err = strconv.ParseInt(s, 10, 64); err != nil {
+			return 0, false
+		}
+	default:
+		return 0, false
+	}
+	if n < 0 || n > 2147483647 {
+		return 0, false
+	}
+	return n, true
 }
 
 // xhttpPick download-settings 里写了就用它,没写沿用主连接。
@@ -305,6 +345,11 @@ func xhttpDownloadSettings(proxy Proxy, opts map[string]interface{}) map[string]
 	}
 	if v, ok := ds["reuse-settings"]; ok {
 		merged["reuse-settings"] = v
+	}
+	// 接收缓冲不沿用主连接:download-settings 里没写就不写(与上游一致)
+	delete(merged, "max-receive-buffer-per-stream")
+	if v, ok := ds["max-receive-buffer-per-stream"]; ok {
+		merged["max-receive-buffer-per-stream"] = v
 	}
 	xs := xhttpExtraFields(merged)
 	if path := fmt.Sprint(xhttpPick(ds, "path", GetString(opts, "path"))); path != "" {
