@@ -38,7 +38,8 @@ func TestSurgeVLESSOffByDefault(t *testing.T) {
 func TestSurgeVLESSRealityVision(t *testing.T) {
 	got := produceSurgeVLESS(t, vlessRealityProxy(), true)
 	want := "jp=vless,1.2.3.4,443,username=0b5a8a5e-1c39-4c1e-9f0e-6f4f4b2b9a11,flow=xtls-rprx-vision," +
-		"reality-public-key=Z84J2IelR9ch3k8VtlVhhs5ycBUlXA7wHBWcBrjqnAw,reality-short-id=6ba85179e30d4fc2,sni=www.example.com"
+		"reality-public-key=Z84J2IelR9ch3k8VtlVhhs5ycBUlXA7wHBWcBrjqnAw,reality-short-id=6ba85179e30d4fc2,sni=www.example.com," +
+		"client-fingerprint=chromium-155"
 	if got != want {
 		t.Fatalf("got  %s\nwant %s", got, want)
 	}
@@ -75,19 +76,17 @@ func TestSurgeVLESSPlainTCP(t *testing.T) {
 }
 
 // Surge 不支持的组合跳过,不能写出一行让 Surge 拒载的配置。
+// XHTTP / HTTPUpgrade / VLESS Encryption 现在都支持了(见 surge_vless_xhttp_test.go),
+// 但没开 Encryption 时 Vision 仍然只能配 RAW。
 func TestSurgeVLESSSkipsUnsupported(t *testing.T) {
 	cases := map[string]Proxy{}
 	x := vlessRealityProxy()
 	x["network"] = "xhttp"
-	cases["xhttp"] = x
-	e := vlessRealityProxy()
-	e["encryption"] = "mlkem768x25519plus.native.0rtt.abc"
-	cases["encryption"] = e
+	cases["vision-over-xhttp-without-encryption"] = x
 	cases["vision-over-ws"] = Proxy{"name": "w", "type": "vless", "server": "a", "port": 443, "uuid": "u", "network": "ws", "tls": true, "flow": "xtls-rprx-vision"}
 	cases["vision-no-tls"] = Proxy{"name": "v", "type": "vless", "server": "a", "port": 443, "uuid": "u", "network": "tcp", "flow": "xtls-rprx-vision"}
 	cases["grpc-no-tls"] = Proxy{"name": "g", "type": "vless", "server": "a", "port": 443, "uuid": "u", "network": "grpc"}
-	cases["httpupgrade"] = Proxy{"name": "h", "type": "vless", "server": "a", "port": 443, "uuid": "u", "network": "ws", "tls": true,
-		"ws-opts": map[string]interface{}{"path": "/", "v2ray-http-upgrade": true}}
+	cases["kcp"] = Proxy{"name": "k", "type": "vless", "server": "a", "port": 443, "uuid": "u", "network": "kcp", "tls": true}
 	for name, p := range cases {
 		if got := produceSurgeVLESS(t, p, true); got != "" {
 			t.Errorf("%s 应跳过,实际 %s", name, got)

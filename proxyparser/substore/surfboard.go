@@ -45,11 +45,23 @@ func (p *SurfboardProducer) surfboardAppendTlsParams(result *Result, proxy Proxy
 		return
 	}
 
-	result.AppendIfPresent(",server-cert-fingerprint-sha256=%v", "tls-fingerprint")
+	// 多个指纹用逗号连着写,要加引号(上游 bf6e39a0)
+	if v := proxy["tls-fingerprint"]; v != nil {
+		fp := fmt.Sprint(v)
+		if strings.Contains(fp, ",") {
+			fp = quoteProxyValue(fp)
+		}
+		result.Append(",server-cert-fingerprint-sha256=" + fp)
+	}
 
-	// SNI - 兼容 SubStore 的 "sni" 与 miaomiaowu 的 "servername";JS 中带引号
-	if sni := GetSNI(proxy); sni != "" {
-		result.Append(fmt.Sprintf(`,sni="%s"`, sni))
+	// SNI - 兼容 SubStore 的 "sni" 与 miaomiaowu 的 "servername";带引号并转义 " 和 \(上游 bf6e39a0)。
+	// HTTP/2 CONNECT 关掉 SNI 时写 sni="off"(上游 bf6e39a0)
+	sni := GetSNI(proxy)
+	if GetString(proxy, "type") == "h2-connect" && GetBool(proxy, "disable-sni") {
+		sni = "off"
+	}
+	if sni != "" {
+		result.Append(",sni=" + quoteProxyValue(sni))
 	}
 
 	result.AppendIfPresent(",skip-cert-verify=%v", "skip-cert-verify")
@@ -79,8 +91,9 @@ func (p *SurfboardProducer) Produce(proxies []Proxy, outputType string, opts *Pr
 
 // produceSingle converts a single proxy to Surfboard format string
 func (p *SurfboardProducer) produceSingle(proxy Proxy) (string, error) {
-	// Check for unsupported ws network with v2ray-http-upgrade
-	if GetString(proxy, "network") == "ws" {
+	// HTTPUpgrade 只有 VLESS 支持(上游 b90aab77),其余协议跳过
+	proxyType := p.helper.GetProxyType(proxy)
+	if proxyType != "vless" && GetString(proxy, "network") == "ws" {
 		if wsOpts := GetMap(proxy, "ws-opts"); wsOpts != nil {
 			if GetBool(wsOpts, "v2ray-http-upgrade") {
 				return "", fmt.Errorf("platform Surfboard does not support network ws with http upgrade")
@@ -88,13 +101,9 @@ func (p *SurfboardProducer) produceSingle(proxy Proxy) (string, error) {
 		}
 	}
 
-	// Clean proxy name (remove = and , characters)
-	name := GetString(proxy, "name")
-	name = strings.ReplaceAll(name, "=", "")
-	name = strings.ReplaceAll(name, ",", "")
-	proxy["name"] = name
+	// 节点名:去掉 = , 和会被当成注释的 # ; //(上游 2a173b88,与 Surge 同一套),清洗完为空时用「类型 服务器:端口」
+	proxy["name"] = surgeProxyOutputName(proxy)
 
-	proxyType := p.helper.GetProxyType(proxy)
 	switch proxyType {
 	case "ss":
 		return p.shadowsocks(proxy)
@@ -102,8 +111,12 @@ func (p *SurfboardProducer) produceSingle(proxy Proxy) (string, error) {
 		return p.trojan(proxy)
 	case "vmess":
 		return p.vmess(proxy)
+	case "vless":
+		return p.vless(proxy)
 	case "http":
 		return p.http(proxy)
+	case "h2-connect":
+		return p.h2Connect(proxy)
 	case "snell":
 		return p.snell(proxy)
 	case "socks5":
@@ -173,13 +186,13 @@ func (p *SurfboardProducer) tuic(proxy Proxy) (string, error) {
 
 // hysteria2 converts a hysteria2 proxy to Surfboard format
 func (p *SurfboardProducer) hysteria2(proxy Proxy) (string, error) {
-	// Surfboard 自 2026-06-28(上游 795c980b)起支持 salamander 混淆。
+	// Surfboard 自 2026-06-28(上游 795c980b)起支持 salamander 混淆,2026-11-28(上游 bf6e39a0)起支持 gecko。
 	// 此前这里一刀切拒绝,带 salamander 的 HY2 节点会被整个丢出订阅 —— 而妙妙屋X 生成的
 	// HY2 节点默认就可能带 salamander,用户拿到的 Surfboard 订阅里直接少一个节点。
 	obfs := GetString(proxy, "obfs")
-	if (IsPresent(proxy, "obfs") && obfs != "salamander") ||
-		(IsPresent(proxy, "obfs-password") && obfs != "salamander") {
-		return "", fmt.Errorf("Surfboard Hysteria2 only supports salamander obfs")
+	obfsPassword := GetAnyString(proxy, "obfs-password")
+	if (obfs != "" || obfsPassword != "") && obfs != "salamander" && obfs != "gecko" {
+		return "", fmt.Errorf("Surfboard Hysteria2 supports Salamander and Gecko obfs")
 	}
 
 	result := NewResult(proxy)
@@ -197,9 +210,9 @@ func (p *SurfboardProducer) hysteria2(proxy Proxy) (string, error) {
 		result.Append(fmt.Sprintf(",port-hopping-interval=%s", GetAnyString(proxy, "hop-interval")))
 	}
 
-	// salamander 混淆密码(上游 795c980b)
-	if IsPresent(proxy, "obfs-password") {
-		result.Append(fmt.Sprintf(`,salamander-password="%s"`, GetString(proxy, "obfs-password")))
+	// salamander-password / gecko-password,密码里的 " 和 \ 转义(上游 795c980b / bf6e39a0)
+	if obfsPassword != "" {
+		result.Append(fmt.Sprintf(",%s-password=%s", obfs, quoteProxyValue(obfsPassword)))
 	}
 
 	// tls verification
@@ -402,6 +415,12 @@ func (p *SurfboardProducer) vmess(proxy Proxy) (string, error) {
 	result.Append(fmt.Sprintf("%s=%s,%s,%d", name, proxyType, server, port))
 
 	result.AppendIfPresent(",username=%v", "uuid")
+	// encrypt-method(上游 bf6e39a0):aes-128-gcm / chacha20-ietf-poly1305 照写,auto 不写。
+	// 与上游不同:none / zero 等 Surfboard 没有的值不丢节点,同 Surge 一样不写(交给客户端用 auto)——
+	// VMess 的加密方式由客户端自己选、服务端都收,丢掉节点反而让人连不上。
+	if m := surgeFormatVmessEncryptMethod(GetString(proxy, "cipher")); m != "" {
+		result.Append(",encrypt-method=" + m)
+	}
 
 	// Transport
 	if err := p.handleTransport(result, proxy); err != nil {

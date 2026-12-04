@@ -42,14 +42,20 @@ func (p *SurgeProducer) Produce(proxies []Proxy, outputType string, opts *Produc
 	// 先记下实际输出了哪些节点:dialer-proxy 指向被跳过的节点(WG / VLESS 等)时,
 	// underlying-proxy 就是悬空引用,Surge 拒载。口径同 policy_prune.go:只认「输入里有、
 	// 却没输出」的名字,不认识的名字(模板里的策略组)原样保留。
-	type surgeLine struct{ line, dialer string }
+	type surgeLine struct{ line, dialer, underlying string }
 	var produced []surgeLine
 	inputNames := make([]string, 0, len(proxies))
 	outputNames := make(map[string]bool, len(proxies))
+	// 原名 → 输出名:ProduceOne 会清洗节点名,dialer-proxy / underlying-proxy 引用的还是原名
+	rename := make(map[string]string)
 	for _, proxy := range proxies {
-		// 取原名:ProduceOne 会清洗名字里的 = 和 ,,dialer-proxy 引用的是原名
 		name := GetString(proxy, "name")
 		inputNames = append(inputNames, name)
+		dialer := GetString(proxy, "dialer-proxy")
+		// dialer-proxy 会写成 underlying-proxy,而 Surge 的端口跳跃不能与它同用(上游 d0bf093c),节点跳过
+		if dialer != "" && surgeHasPortHopping(proxy) {
+			continue
+		}
 		line, err := p.ProduceOne(proxy, outputType, opts)
 		if err != nil && !opts.IncludeUnsupportedProxy {
 			continue
@@ -58,16 +64,26 @@ func (p *SurgeProducer) Produce(proxies []Proxy, outputType string, opts *Produc
 			continue
 		}
 		outputNames[name] = true
-		produced = append(produced, surgeLine{line: line, dialer: GetString(proxy, "dialer-proxy")})
+		if newName := GetString(proxy, "name"); newName != name {
+			rename[name] = newName
+		}
+		produced = append(produced, surgeLine{line: line, dialer: dialer, underlying: GetString(proxy, "underlying-proxy")})
 	}
 	pruned := prunePolicyGroups(nil, inputNames, outputNames)
 
 	var result []string
 	for _, l := range produced {
 		line := l.line
+		if to, ok := rename[l.underlying]; ok && l.underlying != "" {
+			line = surgeReplaceUnderlying(line, l.underlying, to)
+		}
 		// convert dailer-proxy to underlying-proxy
 		if l.dialer != "" && !pruned.Dangling(l.dialer) {
-			line += fmt.Sprintf(", underlying-proxy=%s", l.dialer)
+			dialer := l.dialer
+			if to, ok := rename[dialer]; ok {
+				dialer = to
+			}
+			line += fmt.Sprintf(", underlying-proxy=%s", dialer)
 		}
 		result = append(result, line)
 	}
@@ -85,20 +101,23 @@ func (p *SurgeProducer) Produce(proxies []Proxy, outputType string, opts *Produc
 
 // ProduceOne converts a single proxy to Surge format
 func (p *SurgeProducer) ProduceOne(proxy Proxy, outputType string, opts *ProduceOptions) (string, error) {
-	// Check for unsupported ws network with v2ray-http-upgrade
+	// HTTPUpgrade:VMess / Trojan / VLESS 写成 ws=true,ws-http-upgrade=true(上游 2e7a63c6),其余协议 Surge 不支持
 	if GetString(proxy, "network") == "ws" {
-		if wsOpts := GetMap(proxy, "ws-opts"); wsOpts != nil {
-			if GetBool(wsOpts, "v2ray-http-upgrade") {
+		if wsOpts := GetMap(proxy, "ws-opts"); wsOpts != nil && GetBool(wsOpts, "v2ray-http-upgrade") {
+			switch p.helper.GetProxyType(proxy) {
+			case "vmess", "trojan", "vless":
+			default:
 				return "", fmt.Errorf("platform Surge does not support network ws with http upgrade")
 			}
 		}
 	}
 
-	// Clean proxy name
-	name := p.helper.GetProxyName(proxy)
-	name = strings.ReplaceAll(name, "=", "")
-	name = strings.ReplaceAll(name, ",", "")
-	proxy["name"] = name
+	// 节点名:去掉 = , 和会被当成注释的 # ; //(上游 2a173b88),清洗完为空时用「类型 服务器:端口」
+	proxy["name"] = surgeProxyOutputName(proxy)
+
+	if err := surgeCheckTOS(proxy); err != nil {
+		return "", err
+	}
 
 	// Convert ports to string if present
 	if IsPresent(proxy, "ports") {
@@ -240,7 +259,9 @@ func (p *SurgeProducer) trojan(proxy Proxy) (string, error) {
 	if err := p.handleTransport(result, proxy, false); err != nil {
 		return "", err
 	}
-	p.appendTLS(result, proxy)
+	if err := p.appendTLS(result, proxy); err != nil {
+		return "", err
+	}
 	p.appendShadowTLS(result, proxy)
 
 	return result.String(), nil
@@ -257,7 +278,9 @@ func (p *SurgeProducer) anytls(proxy Proxy) (string, error) {
 	result.AppendIfPresent(`,password="%s"`, "password")
 	p.appendIPVersion(result, proxy)
 	p.appendCommonOptions(result, proxy)
-	p.appendTLS(result, proxy)
+	if err := p.appendTLS(result, proxy); err != nil {
+		return "", err
+	}
 	result.AppendIfPresent(`,reuse=%v`, "reuse")
 
 	return result.String(), nil
@@ -290,28 +313,34 @@ func (p *SurgeProducer) vmess(proxy Proxy, includeUnsupported bool) (string, err
 		result.Append(fmt.Sprintf(",vmess-aead=%v", GetInt(proxy, "alterId") == 0))
 	}
 
-	p.appendTLS(result, proxy)
+	if err := p.appendTLS(result, proxy); err != nil {
+		return "", err
+	}
 	p.appendShadowTLS(result, proxy)
 
 	return result.String(), nil
 }
 
 // vless Surge 的 VLESS(iOS 6.0 / Mac 6.12+,见 https://manual.nssurge.com/policies/vless.html):
-// 传输 RAW / WebSocket / gRPC,安全 无 / TLS / REALITY,flow 只有 xtls-rprx-vision(-udp443),
-// UDP 一律 XUDP 不用写。不支持 XHTTP / HTTPUpgrade / mKCP / VLESS Encryption,这几种跳过。
+// 传输 RAW / WebSocket(含 HTTPUpgrade)/ gRPC / XHTTP,安全 无 / TLS / REALITY,flow 只有
+// xtls-rprx-vision(-udp443),可开 VLESS Encryption(上游 d9896398 / a032bc1e),UDP 一律 XUDP 不用写。
+// 哪些组合能写见 supportsVlessTransportSecurity;mKCP 等其它传输跳过。
 func (p *SurgeProducer) vless(proxy Proxy) (string, error) {
-	if enc := strings.TrimSpace(GetString(proxy, "encryption")); enc != "" && enc != "none" {
-		return "", fmt.Errorf("platform Surge does not support VLESS encryption %s", enc)
-	}
 	network := GetString(proxy, "network")
 	switch network {
 	case "", "tcp", "raw", "none":
 		// raw 是 Xray 新版对 tcp 的叫法,none 是部分分享链接的写法,都按 RAW 处理
 		network = "tcp"
-	case "ws", "grpc":
+	case "ws", "grpc", "xhttp":
 	default:
 		return "", fmt.Errorf("platform Surge does not support VLESS network %s", network)
 	}
+	// encryption 原样写进行里,逗号、引号、换行会把整行切错
+	rawEncryption := GetString(proxy, "encryption")
+	if strings.ContainsAny(rawEncryption, ",\r\n\"'") {
+		return "", fmt.Errorf("VLESS encryption contains unsupported characters")
+	}
+	encryption := strings.TrimSpace(rawEncryption)
 	reality := GetMap(proxy, "reality-opts")
 	publicKey := ""
 	if reality != nil {
@@ -320,24 +349,16 @@ func (p *SurgeProducer) vless(proxy Proxy) (string, error) {
 			return "", fmt.Errorf("VLESS REALITY without public-key")
 		}
 	}
-	secure := publicKey != "" || GetBool(proxy, "tls")
-	// WebSocket 只能配 无 / TLS,不能配 REALITY(手册的组合表;与 Sub-Store 091e6f8d 一致)
-	if network == "ws" && publicKey != "" {
-		return "", fmt.Errorf("platform Surge does not support VLESS WebSocket with REALITY")
-	}
 	flow := GetString(proxy, "flow")
 	switch flow {
-	case "":
-	case "xtls-rprx-vision", "xtls-rprx-vision-udp443":
-		// Vision 只能配 RAW + TLS / REALITY,WebSocket、gRPC 都不行
-		if !secure || network != "tcp" {
-			return "", fmt.Errorf("platform Surge does not support VLESS flow %s without TLS / REALITY or over %s", flow, network)
-		}
+	case "", "xtls-rprx-vision", "xtls-rprx-vision-udp443":
 	default:
 		return "", fmt.Errorf("platform Surge does not support VLESS flow %s", flow)
 	}
-	if network == "grpc" && !secure {
-		return "", fmt.Errorf("platform Surge does not support VLESS gRPC without TLS / REALITY")
+	// WebSocket 不能配 REALITY,gRPC 必须 TLS / REALITY 且不能带 Vision;
+	// Vision 没开 Encryption 时只能配 RAW + TLS / REALITY,开了 Encryption 就不挑传输
+	if !supportsVlessTransportSecurity(proxy) {
+		return "", fmt.Errorf("platform Surge does not support this VLESS transport, TLS or flow combination")
 	}
 
 	result := &Result{Proxy: proxy}
@@ -349,10 +370,18 @@ func (p *SurgeProducer) vless(proxy Proxy) (string, error) {
 	if flow != "" {
 		result.Append(",flow=" + flow)
 	}
+	// none 就是不加密,与不写一样;链接里没写 encryption 时解析也会填 none,不写免得每行多一项
+	if encryption != "" && encryption != "none" {
+		result.Append(",encryption=" + encryption)
+	}
 	p.appendIPVersion(result, proxy)
 	p.appendCommonOptions(result, proxy)
 
 	switch network {
+	case "xhttp":
+		if err := surgeAppendXHTTP(result, proxy); err != nil {
+			return "", err
+		}
 	case "ws":
 		p.handleTransport(result, proxy, false)
 	case "grpc":
@@ -384,8 +413,13 @@ func (p *SurgeProducer) vless(proxy Proxy) (string, error) {
 		if alpn := GetStringSlice(proxy, "alpn"); len(alpn) > 0 {
 			result.Append(fmt.Sprintf(`,alpn="%s"`, strings.Join(alpn, ",")))
 		}
+		if fp := surgeClientFingerprint(proxy); fp != "" {
+			result.Append(",client-fingerprint=" + fp)
+		}
 	} else if GetBool(proxy, "tls") {
-		p.appendTLS(result, proxy)
+		if err := p.appendTLS(result, proxy); err != nil {
+			return "", err
+		}
 	}
 
 	return result.String(), nil
@@ -412,7 +446,9 @@ func (p *SurgeProducer) http(proxy Proxy) (string, error) {
 	result.AppendIfPresent(`,password="%s"`, "password")
 	p.appendIPVersion(result, proxy)
 	p.appendCommonOptions(result, proxy)
-	p.appendTLS(result, proxy)
+	if err := p.appendTLS(result, proxy); err != nil {
+		return "", err
+	}
 	p.appendShadowTLS(result, proxy)
 
 	return result.String(), nil
@@ -444,22 +480,12 @@ func (p *SurgeProducer) socks5(proxy Proxy) (string, error) {
 	result.AppendIfPresent(`,username="%s"`, "username")
 	result.AppendIfPresent(`,password="%s"`, "password")
 	p.appendIPVersion(result, proxy)
+	// 与其它协议共用一套参数(上游 d0bf093c 起 SOCKS5 也写 tfo),外加 udp-relay
+	p.appendCommonOptionsUDP(result, proxy, true)
 
-	// Note: tfo is not supported by Surge for socks5, so we skip it here
-	result.AppendIfPresent(`,no-error-alert=%v`, "no-error-alert")
-	result.AppendIfPresent(`,udp-relay=%v`, "udp")
-	result.AppendIfPresent(`,test-url=%s`, "test-url")
-	result.AppendIfPresent(`,test-timeout=%d`, "test-timeout")
-	result.AppendIfPresent(`,test-udp=%s`, "test-udp")
-	result.AppendIfPresent(`,hybrid=%s`, "hybrid")
-	result.AppendIfPresent(`,tos=%s`, "tos")
-	result.AppendIfPresent(`,allow-other-interface=%s`, "allow-other-interface")
-	result.AppendIfPresent(`,interface=%s`, "interface-name")
-	result.AppendIfPresent(`,interface=%s`, "interface")
-	result.AppendIfPresent(`,block-quic=%s`, "block-quic")
-	result.AppendIfPresent(`,underlying-proxy=%s`, "underlying-proxy")
-
-	p.appendTLS(result, proxy)
+	if err := p.appendTLS(result, proxy); err != nil {
+		return "", err
+	}
 	p.appendShadowTLS(result, proxy)
 
 	return result.String(), nil
@@ -502,15 +528,11 @@ func (p *SurgeProducer) snell(proxy Proxy) (string, error) {
 
 	p.appendShadowTLS(result, proxy)
 
-	// reuse 保持历史默认；tfo 只在节点显式配置时输出，避免擅自改变客户端行为。
+	// reuse 保持历史默认；tfo 只在节点显式配置时输出(没有 tfo 时 appendCommonOptions 回退读旧字段 fast-open)。
 	if IsPresent(proxy, "reuse") {
 		result.Append(fmt.Sprintf(",reuse=%v", GetBool(proxy, "reuse")))
 	} else {
 		result.Append(",reuse=true")
-	}
-	// appendCommonOptions 已输出显式 tfo；这里只兼容旧字段 fast-open。
-	if !IsPresent(proxy, "tfo") && IsPresent(proxy, "fast-open") {
-		result.Append(fmt.Sprintf(",tfo=%v", GetBool(proxy, "fast-open")))
 	}
 
 	return result.String(), nil
@@ -535,39 +557,18 @@ func (p *SurgeProducer) tuic(proxy Proxy) (string, error) {
 	result.AppendIfPresent(`,password="%s"`, "password")
 	result.AppendIfPresent(`,token=%s`, "token")
 
-	// port hopping
-	if IsPresent(proxy, "ports") {
-		ports := strings.ReplaceAll(GetString(proxy, "ports"), ",", ";")
-		result.Append(fmt.Sprintf(`,port-hopping="%s"`, ports))
+	if err := surgeAppendPortHopping(result, proxy); err != nil {
+		return "", err
 	}
-	result.AppendIfPresent(`,port-hopping-interval=%s`, "hop-interval")
 
 	p.appendIPVersion(result, proxy)
+	// tfo(回退 fast-open)与 ecn 都在共用参数里
+	p.appendCommonOptions(result, proxy)
 
-	// Common options except tfo (we handle it separately below)
-	result.AppendIfPresent(`,no-error-alert=%v`, "no-error-alert")
-	result.AppendIfPresent(`,test-url=%s`, "test-url")
-	result.AppendIfPresent(`,test-timeout=%d`, "test-timeout")
-	result.AppendIfPresent(`,test-udp=%s`, "test-udp")
-	result.AppendIfPresent(`,hybrid=%s`, "hybrid")
-	result.AppendIfPresent(`,tos=%s`, "tos")
-	result.AppendIfPresent(`,allow-other-interface=%s`, "allow-other-interface")
-	result.AppendIfPresent(`,interface=%s`, "interface-name")
-	result.AppendIfPresent(`,interface=%s`, "interface")
-	result.AppendIfPresent(`,block-quic=%s`, "block-quic")
-	result.AppendIfPresent(`,underlying-proxy=%s`, "underlying-proxy")
-
-	p.appendTLS(result, proxy)
-	p.appendShadowTLS(result, proxy)
-
-	// tfo: prefer tfo, fallback to fast-open
-	if IsPresent(proxy, "tfo") {
-		result.Append(fmt.Sprintf(",tfo=%v", GetBool(proxy, "tfo")))
-	} else if IsPresent(proxy, "fast-open") {
-		result.Append(fmt.Sprintf(",tfo=%v", GetBool(proxy, "fast-open")))
+	if err := p.appendTLS(result, proxy); err != nil {
+		return "", err
 	}
-
-	result.AppendIfPresent(`,ecn=%v`, "ecn")
+	p.appendShadowTLS(result, proxy)
 
 	return result.String(), nil
 }
@@ -715,7 +716,8 @@ func (p *SurgeProducer) hysteria2(proxy Proxy) (string, error) {
 		"salamander": "salamander-password",
 		"gecko":      "gecko-password",
 	}[GetString(proxy, "obfs")]
-	if IsPresent(proxy, "obfs-password") && obfsPasswordField == "" {
+	obfsPassword := GetAnyString(proxy, "obfs-password")
+	if obfsPassword != "" && obfsPasswordField == "" {
 		return "", fmt.Errorf("only salamander and gecko obfs are supported")
 	}
 
@@ -728,21 +730,21 @@ func (p *SurgeProducer) hysteria2(proxy Proxy) (string, error) {
 
 	result.AppendIfPresent(`,password="%s"`, "password")
 
-	// port hopping
-	if IsPresent(proxy, "ports") {
-		ports := strings.ReplaceAll(GetString(proxy, "ports"), ",", ";")
-		result.Append(fmt.Sprintf(`,port-hopping="%s"`, ports))
+	if err := surgeAppendPortHopping(result, proxy); err != nil {
+		return "", err
 	}
-	result.AppendIfPresent(`,port-hopping-interval=%s`, "hop-interval")
 
-	// salamander / gecko obfs
-	if IsPresent(proxy, "obfs-password") && obfsPasswordField != "" {
-		result.Append(fmt.Sprintf(`,%s="%s"`, obfsPasswordField, GetString(proxy, "obfs-password")))
+	// salamander / gecko obfs:密码里的 " 和 \ 要转义(上游 bf6e39a0),否则带引号的密码会把行切错
+	if obfsPassword != "" {
+		result.Append(fmt.Sprintf(`,%s=%s`, obfsPasswordField, quoteProxyValue(obfsPassword)))
 	}
 
 	p.appendIPVersion(result, proxy)
+	// ecn 在共用参数里
 	p.appendCommonOptions(result, proxy)
-	p.appendTLS(result, proxy)
+	if err := p.appendTLS(result, proxy); err != nil {
+		return "", err
+	}
 	p.appendShadowTLS(result, proxy)
 
 	// download-bandwidth
@@ -752,8 +754,6 @@ func (p *SurgeProducer) hysteria2(proxy Proxy) (string, error) {
 			result.Append(fmt.Sprintf(",download-bandwidth=%s", match))
 		}
 	}
-
-	result.AppendIfPresent(`,ecn=%v`, "ecn")
 
 	return result.String(), nil
 }
@@ -793,6 +793,15 @@ func (p *SurgeProducer) trustTunnel(proxy Proxy) (string, error) {
 		GetString(proxy, "name"), GetString(proxy, "server"), GetInt(proxy, "port")))
 	result.AppendIfPresent(`,username="%v"`, "username")
 	result.AppendIfPresent(`,password="%v"`, "password")
+	// client-random-auth-key(上游 091e6f8d):只能是十六进制串,否则节点跳过
+	if v := proxy["client-random-auth-key"]; v != nil {
+		key, ok := v.(string)
+		key = stripSurgeQuotes(key)
+		if !ok || !surgeHexRegex.MatchString(key) {
+			return "", fmt.Errorf("TrustTunnel client-random-auth-key must be a hex string")
+		}
+		result.Append(",client-random-auth-key=" + key)
+	}
 	// 上游这里还会写根级 headers(appendHeaders),我们这套 producer 尚未支持根级 headers,
 	// 先跳过 —— 缺它只是少一个可选头,不影响节点能不能用。
 	result.AppendIfPresent(",max-streams=%v", "max-streams")
@@ -800,10 +809,14 @@ func (p *SurgeProducer) trustTunnel(proxy Proxy) (string, error) {
 		result.Append(",h3=true")
 	}
 	p.appendIPVersion(result, proxy)
-	p.appendTLS(result, proxy)
+	if err := p.appendTLS(result, proxy); err != nil {
+		return "", err
+	}
 	p.appendCommonOptions(result, proxy)
 	return result.String(), nil
 }
+
+var surgeHexRegex = regexp.MustCompile(`^[0-9a-fA-F]+$`)
 
 // masqueSurge 输出 Surge 的 MASQUE 节点(上游 6fff06f1,2026-09-03)。
 func (p *SurgeProducer) masqueSurge(proxy Proxy) (string, error) {
@@ -813,16 +826,14 @@ func (p *SurgeProducer) masqueSurge(proxy Proxy) (string, error) {
 	result.AppendIfPresent(`,username="%v"`, "username")
 	result.AppendIfPresent(`,password="%v"`, "password")
 
-	if IsPresent(proxy, "ports") {
-		ports := strings.ReplaceAll(GetAnyString(proxy, "ports"), ",", ";")
-		result.Append(fmt.Sprintf(`,port-hopping="%s"`, ports))
-	}
-	if IsPresent(proxy, "hop-interval") {
-		result.Append(fmt.Sprintf(",port-hopping-interval=%s", GetAnyString(proxy, "hop-interval")))
+	if err := surgeAppendPortHopping(result, proxy); err != nil {
+		return "", err
 	}
 
 	p.appendIPVersion(result, proxy)
-	p.appendTLS(result, proxy)
+	if err := p.appendTLS(result, proxy); err != nil {
+		return "", err
+	}
 	p.appendCommonOptions(result, proxy)
 	return result.String(), nil
 }
@@ -844,25 +855,66 @@ func (p *SurgeProducer) appendCommonOptions(result *Result, proxy Proxy) {
 	p.appendCommonOptionsUDP(result, proxy, false)
 }
 
-func (p *SurgeProducer) appendCommonOptionsUDP(result *Result, _ Proxy, udpRelay bool) {
-	result.AppendIfPresent(`,no-error-alert=%v`, "no-error-alert")
-	result.AppendIfPresent(`,tfo=%v`, "tfo")
-	if udpRelay {
-		result.AppendIfPresent(`,udp-relay=%v`, "udp")
+// appendCommonOptionsUDP 对齐上游 appendSurgePolicyParameters(d0bf093c / 8edb26fe):
+//   - tfo 没写时回退读旧字段 fast-open;ecn 所有协议都写(不再只有 TUIC / HY2);
+//   - interface 与 interface-name 只写一个(interface 优先),另写 dns-follow-interface;WireGuard 不写这三项;
+//   - direct 不写 no-error-alert / ecn / underlying-proxy;
+//   - 值里带逗号的加引号,数字按原样写(原来 %s / %d 遇到数字 / 小数会写出 %!s(int=…))。
+//
+// tos 的合法性(0–255)在 ProduceOne 里先查过。
+func (p *SurgeProducer) appendCommonOptionsUDP(result *Result, proxy Proxy, udpRelay bool) {
+	proxyType := GetString(proxy, "type")
+	isDirect := proxyType == "direct"
+	supportsInterface := proxyType != "wireguard" && proxyType != "wireguard-surge"
+
+	if !isDirect {
+		appendSurgeParam(result, "no-error-alert", proxy["no-error-alert"])
 	}
-	result.AppendIfPresent(`,test-url=%s`, "test-url")
-	result.AppendIfPresent(`,test-timeout=%d`, "test-timeout")
-	result.AppendIfPresent(`,test-udp=%s`, "test-udp")
-	result.AppendIfPresent(`,hybrid=%s`, "hybrid")
-	result.AppendIfPresent(`,tos=%s`, "tos")
-	result.AppendIfPresent(`,allow-other-interface=%s`, "allow-other-interface")
-	result.AppendIfPresent(`,interface=%s`, "interface-name")
-	result.AppendIfPresent(`,interface=%s`, "interface")
-	result.AppendIfPresent(`,block-quic=%s`, "block-quic")
-	result.AppendIfPresent(`,underlying-proxy=%s`, "underlying-proxy")
+	tfo := proxy["tfo"]
+	if tfo == nil {
+		tfo = proxy["fast-open"]
+	}
+	appendSurgeParam(result, "tfo", tfo)
+	if udpRelay {
+		appendSurgeParam(result, "udp-relay", proxy["udp"])
+	}
+	appendSurgeParam(result, "test-url", proxy["test-url"])
+	appendSurgeParam(result, "test-timeout", proxy["test-timeout"])
+	appendSurgeParam(result, "test-udp", proxy["test-udp"])
+	appendSurgeParam(result, "hybrid", proxy["hybrid"])
+	tos := proxy["tos"]
+	if s, ok := tos.(string); ok {
+		tos = stripSurgeQuotes(s)
+	}
+	appendSurgeParam(result, "tos", tos)
+	if supportsInterface {
+		appendSurgeParam(result, "allow-other-interface", proxy["allow-other-interface"])
+		iface := proxy["interface"]
+		if iface == nil {
+			iface = proxy["interface-name"]
+		}
+		appendSurgeParam(result, "interface", iface)
+		appendSurgeParam(result, "dns-follow-interface", proxy["dns-follow-interface"])
+	}
+	appendSurgeParam(result, "block-quic", proxy["block-quic"])
+	if !isDirect {
+		appendSurgeParam(result, "ecn", proxy["ecn"])
+		appendSurgeParam(result, "underlying-proxy", proxy["underlying-proxy"])
+	}
 }
 
-func (p *SurgeProducer) appendTLS(result *Result, _ Proxy) {
+// surgeTLSEnabled 节点是否真的走 TLS:VMess / VLESS / HTTP / SOCKS5 看 tls 字段,其余协议(Trojan、AnyTLS、
+// TUIC、HY2……)本身就是 TLS。上游只在这种情况下写 client-fingerprint / ech-config。
+func surgeTLSEnabled(proxy Proxy) bool {
+	switch GetString(proxy, "type") {
+	case "vmess", "vless", "http", "socks5":
+		return GetBool(proxy, "tls")
+	}
+	return true
+}
+
+// appendTLS 写 TLS 参数;节点开了 ECH 却没有内联配置时报错(节点跳过)。
+func (p *SurgeProducer) appendTLS(result *Result, proxy Proxy) error {
 	result.AppendIfPresent(`,tls=%v`, "tls")
 	result.AppendIfPresent(`,server-cert-fingerprint-sha256=%s`, "tls-fingerprint")
 
@@ -883,6 +935,23 @@ func (p *SurgeProducer) appendTLS(result *Result, _ Proxy) {
 	}
 
 	result.AppendIfPresent(`,skip-cert-verify=%v`, "skip-cert-verify")
+
+	if !surgeTLSEnabled(proxy) {
+		return nil
+	}
+	// client-fingerprint(上游 eb8c97a2)
+	if fp := surgeClientFingerprint(proxy); fp != "" {
+		result.Append(",client-fingerprint=" + fp)
+	}
+	// ech-config(上游 0b96a8fa)
+	config, err := surgeECHConfig(proxy)
+	if err != nil {
+		return err
+	}
+	if config != "" {
+		result.Append(",ech-config=" + config)
+	}
+	return nil
 }
 
 func (p *SurgeProducer) appendShadowTLS(result *Result, proxy Proxy) {
@@ -921,6 +990,10 @@ func (p *SurgeProducer) handleTransport(result *Result, proxy Proxy, includeUnsu
 	if network == "ws" {
 		result.Append(",ws=true")
 		if wsOpts := GetMap(proxy, "ws-opts"); wsOpts != nil {
+			// HTTPUpgrade(上游 2e7a63c6);只有 VMess / Trojan / VLESS 会走到这里,别的协议在 ProduceOne 已跳过
+			if GetBool(wsOpts, "v2ray-http-upgrade") {
+				result.Append(",ws-http-upgrade=true")
+			}
 			if path := GetString(wsOpts, "path"); path != "" {
 				result.Append(fmt.Sprintf(",ws-path=%s", path))
 			}
@@ -944,7 +1017,6 @@ func (p *SurgeProducer) handleTransport(result *Result, proxy Proxy, includeUnsu
 
 	return nil
 }
-
 
 // surgeVmessEncryptValues 镜像 JS formatSurgeVmessEncryptMethod 的支持值。
 var surgeVmessEncryptValues = []string{"aes-128-gcm", "chacha20-poly1305"}

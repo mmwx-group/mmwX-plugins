@@ -49,11 +49,11 @@ func TestUnsupportedFormatsDropWireGuardCleanly(t *testing.T) {
 }
 
 // Surfboard 的错误分支以前写反了:IncludeUnsupportedProxy=false 时直接 return err。
-// 对 vless 等其它不支持的类型也一样,不只是 WG。
+// 对 Hysteria v1 等其它不支持的类型也一样,不只是 WG(VLESS 上游 b90aab77 起 Surfboard 已支持)。
 func TestSurfboardSkipsAnyUnsupportedProxy(t *testing.T) {
 	proxies := append(dropTestProxies(), Proxy{
-		"name": "vl", "type": "vless", "server": "5.6.7.8", "port": 443,
-		"uuid": "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+		"name": "hy1", "type": "hysteria", "server": "5.6.7.8", "port": 443,
+		"auth-str": "pw",
 	})
 	for _, opts := range []*ProduceOptions{nil, {}, {IncludeUnsupportedProxy: true}} {
 		out, err := NewSurfboardProducer().Produce(proxies, "", opts)
