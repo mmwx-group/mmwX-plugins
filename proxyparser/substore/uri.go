@@ -498,7 +498,19 @@ func (p *URIProducer) encodeVMess(proxy Proxy) (string, error) {
 						config["path"] = pathStr
 					}
 				}
-				if headers := GetMap(opts, "headers"); headers != nil {
+				// HTTPUpgrade 的早数据写回 path 的 ?ed=
+				if network == "ws" && GetBool(opts, "v2ray-http-upgrade") {
+					path, _ := config["path"].(string)
+					if path = uriHTTPUpgradePath(path, opts); path != "" {
+						config["path"] = path
+					}
+				}
+				if network == "h2" {
+					// h2 的 host 是列表(h2-opts.host),逗号连起来全写上;以前只读 headers.Host,h2-opts.host 整个丢了
+					if host := uriH2Host(opts); host != "" {
+						config["host"] = host
+					}
+				} else if headers := GetMap(opts, "headers"); headers != nil {
 					if host := headers["Host"]; host != nil {
 						if hostSlice, ok := host.([]interface{}); ok && len(hostSlice) > 0 {
 							config["host"] = fmt.Sprintf("%v", hostSlice[0])
@@ -645,7 +657,15 @@ func (p *URIProducer) encodeVLESS(proxy Proxy) (string, error) {
 	switch network {
 	case "ws":
 		if wsOpts := GetMap(proxy, "ws-opts"); wsOpts != nil {
-			if path := GetString(wsOpts, "path"); path != "" {
+			path := GetString(wsOpts, "path")
+			if GetBool(wsOpts, "v2ray-http-upgrade") {
+				// HTTPUpgrade 的早数据写回 path 的 ?ed=,自定义的早数据请求头写 eh(上游 uri.js)
+				path = uriHTTPUpgradePath(path, wsOpts)
+				if eh := GetString(wsOpts, "early-data-header-name"); eh != "" {
+					params.Set("eh", eh)
+				}
+			}
+			if path != "" {
 				params.Set("path", path)
 			}
 			if headers := GetMap(wsOpts, "headers"); headers != nil {
@@ -814,7 +834,12 @@ func (p *URIProducer) encodeTrojan(proxy Proxy) (string, error) {
 		switch network {
 		case "ws":
 			if wsOpts := GetMap(proxy, "ws-opts"); wsOpts != nil {
-				if path := GetString(wsOpts, "path"); path != "" {
+				path := GetString(wsOpts, "path")
+				if GetBool(wsOpts, "v2ray-http-upgrade") {
+					// HTTPUpgrade 的早数据写回 path 的 ?ed=
+					path = uriHTTPUpgradePath(path, wsOpts)
+				}
+				if path != "" {
 					params.Set("path", path)
 				}
 				if headers := GetMap(wsOpts, "headers"); headers != nil {
@@ -967,6 +992,10 @@ func (p *URIProducer) encodeShadowsocks(proxy Proxy) (string, error) {
 		// path/host (JS 913-945); ws/其它 transport-opts
 		if opts := GetMap(proxy, network+"-opts"); opts != nil {
 			path := uriFirstString(opts["path"])
+			if network == "ws" && GetBool(opts, "v2ray-http-upgrade") {
+				// HTTPUpgrade 的早数据写回 path 的 ?ed=
+				path = uriHTTPUpgradePath(path, opts)
+			}
 			if path != "" {
 				query.WriteString("&path=" + uriEncodeComponent(path))
 			}
@@ -988,7 +1017,13 @@ func (p *URIProducer) encodeShadowsocks(proxy Proxy) (string, error) {
 	}
 
 	// security / reality (JS line 961-993)
-	if realityOpts := GetMap(proxy, "reality-opts"); realityOpts != nil {
+	// extra(Xray 的进阶传输参数,原样存在 _extra):REALITY 或 XHTTP 传输时都带上(上游 d8fc0e69,原来只有 REALITY)
+	realityOpts := GetMap(proxy, "reality-opts")
+	ssExtra := ""
+	if extra := GetString(proxy, "_extra"); extra != "" && (realityOpts != nil || network == "xhttp") {
+		ssExtra = "&extra=" + uriEncodeComponent(extra)
+	}
+	if realityOpts != nil {
 		query.WriteString("&security=reality")
 		if pbk := GetString(realityOpts, "public-key"); pbk != "" {
 			query.WriteString("&pbk=" + uriEncodeComponent(pbk))
@@ -999,14 +1034,15 @@ func (p *URIProducer) encodeShadowsocks(proxy Proxy) (string, error) {
 		if spx := GetString(realityOpts, "_spider-x"); spx != "" {
 			query.WriteString("&spx=" + uriEncodeComponent(spx))
 		}
-		if extra := GetString(proxy, "_extra"); extra != "" {
-			query.WriteString("&extra=" + uriEncodeComponent(extra))
-		}
+		query.WriteString(ssExtra)
 		if mode := GetString(proxy, "_mode"); mode != "" {
 			query.WriteString("&mode=" + uriEncodeComponent(mode))
 		}
-	} else if GetBool(proxy, "tls") {
-		query.WriteString("&security=tls")
+	} else {
+		if GetBool(proxy, "tls") {
+			query.WriteString("&security=tls")
+		}
+		query.WriteString(ssExtra)
 	}
 
 	// sni / allowInsecure 仅在 tls 时输出 (JS line 989-993)
@@ -1516,7 +1552,7 @@ func (p *URIProducer) encodeAnyTLS(proxy Proxy) (string, error) {
 	}
 
 	// Build URI (frontend line 792-794)
-	uri := fmt.Sprintf("anytls://%s@%s:%d", url.PathEscape(password), server, port)
+	uri := fmt.Sprintf("anytls://%s@%s:%d", uriEncodeAnyTLSPassword(password), server, port)
 	if len(params) > 0 {
 		uri += "/?" + params.Encode()
 	}
@@ -1668,6 +1704,75 @@ func (p *URIProducer) encodeMieru(proxy Proxy) (string, error) {
 
 	userinfo := url.UserPassword(GetString(proxy, "username"), GetString(proxy, "password")).String()
 	return fmt.Sprintf("mierus://%s@%s?%s", userinfo, server, params.Encode()), nil
+}
+
+// uriEncodeAnyTLSPassword anytls:// 的密码:'@' ':' '/' '?' '#' '%' 空格等都编码(上游 f9cfc754 是整段
+// encodeURIComponent)。与 trojan(uriEncodeTrojanPassword)同样的取舍:'+' 和其余 sub-delims 保持字面量 ——
+// proxyparser ≤v0.2.7 读 anytls 密码不解码,base64 风格的密码编成 %2B / %3D 它就读错;
+// ':' 不同于 trojan 要编码:按标准 URL 解析 userinfo 的客户端会把它当成「用户名:密码」的分隔。
+// 以前用 url.PathEscape,'@' ':' 原样写出。
+func uriEncodeAnyTLSPassword(s string) string {
+	return uriEscapeExcept(s, "-._~!$&'()*+,;=")
+}
+
+// uriHTTPUpgradePath HTTPUpgrade 开了早数据(ws-opts.v2ray-http-upgrade-fast-open)时,把长度写回 path 的 ?ed=
+// (Xray / v2rayN 的写法):先取 _v2ray-http-upgrade-ed,其次 path 里原有的,都没有用 2560(上游 setHttpUpgradeEarlyDataPath)。
+// 没开早数据时 path 原样返回。
+func uriHTTPUpgradePath(path string, opts map[string]interface{}) string {
+	if !GetBool(opts, "v2ray-http-upgrade-fast-open") {
+		return path
+	}
+	if path == "" {
+		path = "/"
+	}
+	stripped, pathEd := clashExtractPathQueryParam(path, "ed")
+	ed := GetAnyString(opts, "_v2ray-http-upgrade-ed")
+	if !regexpDigits.MatchString(ed) {
+		ed = ""
+	}
+	if ed == "" && regexpDigits.MatchString(pathEd) {
+		ed = pathEd
+	}
+	if ed == "" {
+		ed = "2560"
+	}
+	sep := "?"
+	if strings.Contains(stripped, "?") {
+		sep = "&"
+		if strings.HasSuffix(stripped, "?") || strings.HasSuffix(stripped, "&") {
+			sep = ""
+		}
+	}
+	return stripped + sep + "ed=" + ed
+}
+
+// uriH2Host h2 的 host:h2-opts.host(列表)优先,其次 headers 里的 Host;列表用逗号连起来全写上(上游 9404971f)。
+func uriH2Host(opts map[string]interface{}) string {
+	join := func(v interface{}) string {
+		switch t := v.(type) {
+		case string:
+			return t
+		case []string:
+			return strings.Join(t, ",")
+		case []interface{}:
+			parts := make([]string, 0, len(t))
+			for _, item := range t {
+				if s := fmt.Sprint(item); item != nil && s != "" {
+					parts = append(parts, s)
+				}
+			}
+			return strings.Join(parts, ",")
+		}
+		return ""
+	}
+	if host := join(opts["host"]); host != "" {
+		return host
+	}
+	headers := xhttpAnyMap(opts["headers"])
+	if host := join(headers["host"]); host != "" {
+		return host
+	}
+	return join(headers["Host"])
 }
 
 // uriJSONValue 对应上游 serializeUriJsonValue:字符串原样,JSON 对象序列化,其余为空

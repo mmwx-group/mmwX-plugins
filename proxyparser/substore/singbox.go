@@ -1534,7 +1534,10 @@ func (p *SingboxProducer) trojanParser(proxy Proxy) (map[string]interface{}, err
 	p.networkParser(proxy, parsed)
 	p.tfoParser(proxy, parsed)
 	p.detourParser(proxy, parsed)
-	if err := p.tlsParser(proxy, parsed); err != nil {
+	if isTrojanGrpcH2c(proxy) {
+		// gRPC 明文(h2c,tls: false):sing-box 可以不开 TLS,不写 tls(上游 08b272c5)
+		delete(parsed, "tls")
+	} else if err := p.tlsParser(proxy, parsed); err != nil {
 		return nil, err
 	}
 	p.smuxParser(proxy, parsed)
