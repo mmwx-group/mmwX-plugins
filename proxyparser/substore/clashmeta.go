@@ -95,6 +95,11 @@ func (p *ClashMetaProducer) Produce(proxies []Proxy, outputType string, opts *Pr
 
 		// Skip if include-unsupported-proxy is not set
 		if !opts.IncludeUnsupportedProxy {
+			// Trojan + gRPC 明文(h2c):mihomo 的 Trojan 没有不加密的写法,删掉 tls 就成了 TLS,只能跳过(上游 08b272c5)
+			if isTrojanGrpcH2c(proxy) {
+				continue
+			}
+
 			// Snell:mihomo 支持 v1–v6,v6 另有 PSK / mode / 混淆的限制(上游 e043346d,见 supportsMihomoSnell)
 			if proxyType == "snell" && !supportsMihomoSnell(proxy) {
 				continue
@@ -399,7 +404,8 @@ func (p *ClashMetaProducer) Produce(proxies []Proxy, outputType string, opts *Pr
 			"naive": true, "trusttunnel": true, "masque": true,
 			"shadowquic": true,
 		}
-		if deleteTLSTypes[proxyType] {
+		// Trojan gRPC h2c 保留 tls: false(带 include-unsupported-proxy 输出时才会走到这里)
+		if deleteTLSTypes[proxyType] && !isTrojanGrpcH2c(transformed) {
 			delete(transformed, "tls")
 		}
 
@@ -473,6 +479,16 @@ func (p *ClashMetaProducer) Produce(proxies []Proxy, outputType string, opts *Pr
 	}
 
 	return sb.String(), nil
+}
+
+// isTrojanGrpcH2c Trojan + gRPC 且明确写了 tls: false(不是 REALITY):明文 h2c,Loon 的 over-tls=false 写法。
+// mihomo / Clash 的 Trojan 没有不加密的写法;sing-box 可以不开 TLS(上游 08b272c5 isTrojanGrpcH2c)。
+func isTrojanGrpcH2c(proxy Proxy) bool {
+	if GetString(proxy, "type") != "trojan" || GetString(proxy, "network") != "grpc" {
+		return false
+	}
+	tls, ok := proxy["tls"].(bool)
+	return ok && !tls && !IsPresent(proxy, "reality-opts")
 }
 
 // supportsMihomoSnell mihomo 能不能用这个 Snell 节点(上游 e043346d supportsMihomoSnell):
