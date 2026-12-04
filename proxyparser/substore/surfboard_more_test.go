@@ -59,14 +59,14 @@ func TestSurfboardHysteria2KeepsSalamander(t *testing.T) {
 	}
 }
 
-// 其它混淆 Surfboard 仍不支持,继续拒绝。
+// salamander / gecko 以外的混淆 Surfboard 仍不支持,继续拒绝(gecko 上游 bf6e39a0 起支持,见 surfboard_h2_gecko_test.go)。
 func TestSurfboardHysteria2RejectsOtherObfs(t *testing.T) {
 	err := surfboardProduceErr(t, Proxy{
 		"name": "h2", "type": "hysteria2", "server": "e.com", "port": 443,
-		"obfs": "gecko", "obfs-password": "x",
+		"obfs": "whatever", "obfs-password": "x",
 	})
-	if err == nil || !strings.Contains(err.Error(), "salamander") {
-		t.Errorf("gecko 应被拒且提示只支持 salamander,实际 %v", err)
+	if err == nil || !strings.Contains(err.Error(), "Salamander and Gecko") {
+		t.Errorf("未知混淆应被拒且提示只支持 Salamander / Gecko,实际 %v", err)
 	}
 }
 
