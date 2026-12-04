@@ -468,28 +468,37 @@ func (p *LoonProducer) vmess(proxy Proxy, _ bool) (string, error) {
 }
 
 func (p *LoonProducer) vless(proxy Proxy, _ bool) (string, error) {
-	// Check encryption
-	if IsPresent(proxy, "encryption") && GetString(proxy, "encryption") != "none" {
-		return "", fmt.Errorf("VLESS encryption is not supported")
-	}
-
-	isXtls := false
-	isReality := IsPresent(proxy, "reality-opts")
-	isGrpc := GetString(proxy, "network") == "grpc"
-	isXhttp := GetString(proxy, "network") == "xhttp"
-
-	if isXhttp && GetString(proxy, "flow") != "" {
-		return "", fmt.Errorf("VLESS XHTTP does not support flow")
-	}
 	// flow 为空串等于没写:解析 vless:// 链接时总会写 flow(链接里没有就是 ""),从前按「存在」判断,
 	// 不带 flow 的普通 VLESS(ws / tls 等)在 Loon 订阅里整条被丢
-	if !isXhttp && GetString(proxy, "flow") != "" {
-		flow := GetString(proxy, "flow")
-		if flow == "xtls-rprx-vision" {
-			isXtls = true
-		} else {
-			return "", fmt.Errorf("VLESS flow(%s) is not supported", flow)
+	flow := GetString(proxy, "flow")
+	isXtls := flow != ""
+	network := GetString(proxy, "network")
+	isGrpc := network == "grpc"
+	isXhttp := network == "xhttp"
+	isTcp := network == "" || network == "tcp"
+	encryption := GetString(proxy, "encryption")
+	encryptionEnabled := encryption != "" && encryption != "none"
+
+	// REALITY 必须有非空的 public-key(上游 85948dcf)
+	isReality := false
+	if proxy["reality-opts"] != nil {
+		if reality := GetMap(proxy, "reality-opts"); reality != nil {
+			isReality = strings.TrimSpace(GetString(reality, "public-key")) != ""
 		}
+		if !isReality {
+			return "", fmt.Errorf("Loon VLESS REALITY requires a non-blank public-key")
+		}
+	}
+	tls := proxy["tls"]
+	isSecure := isReality || tls == true || tls == "true"
+
+	// flow 只认 Vision(含 xtls-rprx-vision-udp443);没开 VLESS Encryption 时 Vision 只能走 TCP + TLS / REALITY,
+	// 开了 Encryption 则任何传输都行(上游 85948dcf)
+	if isXtls && flow != "xtls-rprx-vision" && flow != "xtls-rprx-vision-udp443" {
+		return "", fmt.Errorf("VLESS flow(%s) is not supported", flow)
+	}
+	if isXtls && !encryptionEnabled && (!isTcp || !isSecure) {
+		return "", fmt.Errorf("Loon VLESS Vision without encryption requires TCP with TLS or REALITY")
 	}
 
 	result := NewResult(proxy)
@@ -499,7 +508,6 @@ func (p *LoonProducer) vless(proxy Proxy, _ bool) (string, error) {
 		GetInt(proxy, "port"),
 		GetString(proxy, "uuid")))
 
-	network := GetString(proxy, "network")
 	if network == "tcp" {
 		delete(proxy, "network")
 	}
@@ -563,8 +571,12 @@ func (p *LoonProducer) vless(proxy Proxy, _ bool) (string, error) {
 	// tls verification
 	result.AppendIfPresent(",skip-cert-verify=%v", "skip-cert-verify")
 
+	// VLESS Encryption 拆成 encryption-*(上游 85948dcf / f01b6ad7),再写 flow
+	if err := appendLoonVlessEncryption(result, encryption); err != nil {
+		return "", err
+	}
 	if isXtls {
-		result.AppendIfPresent(",flow=%s", "flow")
+		result.Append(",flow=" + flow)
 	}
 
 	if isReality {
@@ -599,12 +611,12 @@ func (p *LoonProducer) vless(proxy Proxy, _ bool) (string, error) {
 		result.Append(",udp=true")
 	}
 
-	// tls-profile 只在 TLS / REALITY 时输出;alpn 另外在 XHTTP 时也输出(上游 92ea17c8),
+	// tls-profile 只在 TLS / REALITY / Vision 时输出;alpn 另外在 XHTTP 时也输出(上游 92ea17c8),
 	// gRPC 的 alpn 已在 transport 里写过(上游 08b272c5)
-	if GetBool(proxy, "tls") || IsPresent(proxy, "reality-opts") {
+	if GetBool(proxy, "tls") || isReality || isXtls {
 		appendLoonTLSProfile(result, proxy)
 	}
-	if !isGrpc && (GetBool(proxy, "tls") || IsPresent(proxy, "reality-opts") || isXhttp) {
+	if !isGrpc && (GetBool(proxy, "tls") || isReality || isXtls || isXhttp) {
 		appendLoonAlpn(result, proxy)
 	}
 

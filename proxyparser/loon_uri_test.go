@@ -74,3 +74,35 @@ func TestLoonHysteria2GeckoAndMieruPatternShareLinks(t *testing.T) {
 		t.Fatalf("\n got  %s\n want %s", out, want)
 	}
 }
+
+// 上游 85948dcf「converts Loon VLESS Encryption and Vision through VLESS links」:vless:// 链接里的
+// encryption=mlkem768x25519plus.… 拆成 encryption-mode / encryption-rtt / encryption-public-keys / encryption-padding,
+// 开了 Encryption 的 Vision(含 xtls-rprx-vision-udp443)在 tcp / ws / http / xhttp 上都能输出。
+func TestLoonVlessEncryptionShareLinks(t *testing.T) {
+	keys := strings.Repeat("A", 43) + "." + strings.Repeat("B", 43)
+	const padding = "100-128-128.75-0-111.50-0-3333"
+	for _, c := range []struct{ network, mode, rtt string }{
+		{"tcp", "native", "0rtt"},
+		{"ws", "xorpub", "1rtt"},
+		{"http", "random", "0rtt"},
+		{"xhttp", "native", "1rtt"},
+	} {
+		encryption := "mlkem768x25519plus." + c.mode + "." + c.rtt + "." + padding + "." + keys
+		out, err := loonFromURI(t, "vless://"+loonURITestUUID+"@example.com:443?type="+c.network+"&flow=xtls-rprx-vision-udp443&encryption="+encryption+"#Encrypted")
+		if err != nil {
+			t.Fatalf("%s: %v", c.network, err)
+		}
+		for _, want := range []string{",encryption-mode=" + c.mode, ",encryption-rtt=" + c.rtt, ",encryption-padding=" + padding, ",flow=xtls-rprx-vision-udp443"} {
+			if !strings.Contains(out, want) {
+				t.Fatalf("%s: 缺 %s:\n%s", c.network, want, out)
+			}
+		}
+		found := false
+		for _, part := range strings.Split(out, ",") {
+			found = found || part == "encryption-public-keys="+keys
+		}
+		if !found {
+			t.Fatalf("%s: encryption-public-keys 应不加引号:\n%s", c.network, out)
+		}
+	}
+}
