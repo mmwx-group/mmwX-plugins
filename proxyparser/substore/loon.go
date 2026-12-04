@@ -262,6 +262,7 @@ func (p *LoonProducer) trojan(proxy Proxy) (string, error) {
 		delete(proxy, "network")
 	}
 
+	isGrpc := network == "grpc"
 	isXhttp := network == "xhttp"
 
 	// transport
@@ -271,6 +272,10 @@ func (p *LoonProducer) trojan(proxy Proxy) (string, error) {
 			result.Append(",transport=ws")
 			result.AppendIfPresent(",path=%s", "ws-opts.path")
 			result.AppendIfPresent(",host=%s", "ws-opts.headers.Host")
+		case "grpc":
+			if err := appendLoonGrpc(result, proxy); err != nil {
+				return "", err
+			}
 		case "xhttp":
 			if err := appendLoonXhttp(result, proxy); err != nil {
 				return "", err
@@ -284,9 +289,9 @@ func (p *LoonProducer) trojan(proxy Proxy) (string, error) {
 	result.AppendIfPresent(",skip-cert-verify=%v", "skip-cert-verify")
 
 	// SNI - compatible with both SubStore's "sni" and miaomiaowu's "servername"
-	// XHTTP 下 Loon 用 sni= 而不是 tls-name=(上游 92ea17c8)
+	// gRPC / XHTTP 下 Loon 用 sni= 而不是 tls-name=(上游 92ea17c8 / 08b272c5)
 	if sni := GetSNI(proxy); sni != "" {
-		if isXhttp {
+		if isGrpc || isXhttp {
 			result.Append(fmt.Sprintf(",sni=%s", sni))
 		} else {
 			result.Append(fmt.Sprintf(",tls-name=%s", sni))
@@ -306,9 +311,11 @@ func (p *LoonProducer) trojan(proxy Proxy) (string, error) {
 		result.Append(",udp=true")
 	}
 
-	// tls-profile / alpn
+	// tls-profile / alpn;gRPC 的 alpn 已在 transport 里写过(上游 08b272c5)
 	appendLoonTLSProfile(result, proxy)
-	appendLoonAlpn(result, proxy)
+	if !isGrpc {
+		appendLoonAlpn(result, proxy)
+	}
 
 	// ip-version
 	p.appendIPVersion(result, proxy)
@@ -318,6 +325,7 @@ func (p *LoonProducer) trojan(proxy Proxy) (string, error) {
 
 func (p *LoonProducer) vmess(proxy Proxy, _ bool) (string, error) {
 	isReality := IsPresent(proxy, "reality-opts")
+	isGrpc := GetString(proxy, "network") == "grpc"
 	isXhttp := GetString(proxy, "network") == "xhttp"
 
 	result := NewResult(proxy)
@@ -369,6 +377,10 @@ func (p *LoonProducer) vmess(proxy Proxy, _ bool) (string, error) {
 					result.Append(fmt.Sprintf(",host=%s", httpHost))
 				}
 			}
+		case "grpc":
+			if err := appendLoonGrpc(result, proxy); err != nil {
+				return "", err
+			}
 		case "xhttp":
 			if err := appendLoonXhttp(result, proxy); err != nil {
 				return "", err
@@ -380,8 +392,10 @@ func (p *LoonProducer) vmess(proxy Proxy, _ bool) (string, error) {
 		result.Append(",transport=tcp")
 	}
 
-	// tls
-	result.AppendIfPresent(",over-tls=%v", "tls")
+	// tls;gRPC 的 over-tls 已在 transport 里写过
+	if !isGrpc {
+		result.AppendIfPresent(",over-tls=%v", "tls")
+	}
 
 	// tls verification
 	result.AppendIfPresent(",skip-cert-verify=%v", "skip-cert-verify")
@@ -395,9 +409,9 @@ func (p *LoonProducer) vmess(proxy Proxy, _ bool) (string, error) {
 		result.AppendIfPresent(",short-id=%s", "reality-opts.short-id")
 	} else {
 		// SNI - compatible with both SubStore's "sni" and miaomiaowu's "servername"
-		// XHTTP 下 Loon 用 sni= 而不是 tls-name=(上游 92ea17c8)
+		// gRPC / XHTTP 下 Loon 用 sni= 而不是 tls-name=(上游 92ea17c8 / 08b272c5)
 		if sni := GetSNI(proxy); sni != "" {
-			if isXhttp {
+			if isGrpc || isXhttp {
 				result.Append(fmt.Sprintf(",sni=%s", sni))
 			} else {
 				result.Append(fmt.Sprintf(",tls-name=%s", sni))
@@ -407,7 +421,7 @@ func (p *LoonProducer) vmess(proxy Proxy, _ bool) (string, error) {
 		result.AppendIfPresent(",tls-pubkey-sha256=%s", "tls-pubkey-sha256")
 	}
 
-	// AEAD;Loon 的 VMess XHTTP 只支持 AEAD(alterId 0)
+	// AEAD;Loon 的 VMess gRPC / XHTTP 只支持 AEAD(alterId 0)
 	alterID := GetInt(proxy, "alterId")
 	if IsPresent(proxy, "aead") {
 		if GetBool(proxy, "aead") {
@@ -415,6 +429,9 @@ func (p *LoonProducer) vmess(proxy Proxy, _ bool) (string, error) {
 		} else {
 			alterID = 1
 		}
+	}
+	if isGrpc && alterID != 0 {
+		return "", fmt.Errorf("VMess gRPC requires AEAD")
 	}
 	if isXhttp && alterID != 0 {
 		return "", fmt.Errorf("VMess XHTTP requires AEAD")
@@ -432,11 +449,12 @@ func (p *LoonProducer) vmess(proxy Proxy, _ bool) (string, error) {
 		result.Append(",udp=true")
 	}
 
-	// tls-profile 只在 TLS / REALITY 时输出;alpn 另外在 XHTTP 时也输出(上游 92ea17c8)
+	// tls-profile 只在 TLS / REALITY 时输出;alpn 另外在 XHTTP 时也输出(上游 92ea17c8),
+	// gRPC 的 alpn 已在 transport 里写过(上游 08b272c5)
 	if GetBool(proxy, "tls") || IsPresent(proxy, "reality-opts") {
 		appendLoonTLSProfile(result, proxy)
 	}
-	if GetBool(proxy, "tls") || IsPresent(proxy, "reality-opts") || isXhttp {
+	if !isGrpc && (GetBool(proxy, "tls") || IsPresent(proxy, "reality-opts") || isXhttp) {
 		appendLoonAlpn(result, proxy)
 	}
 
@@ -455,6 +473,7 @@ func (p *LoonProducer) vless(proxy Proxy, _ bool) (string, error) {
 
 	isXtls := false
 	isReality := IsPresent(proxy, "reality-opts")
+	isGrpc := GetString(proxy, "network") == "grpc"
 	isXhttp := GetString(proxy, "network") == "xhttp"
 
 	if isXhttp && GetString(proxy, "flow") != "" {
@@ -519,6 +538,10 @@ func (p *LoonProducer) vless(proxy Proxy, _ bool) (string, error) {
 					result.Append(fmt.Sprintf(",host=%s", httpHost))
 				}
 			}
+		case "grpc":
+			if err := appendLoonGrpc(result, proxy); err != nil {
+				return "", err
+			}
 		case "xhttp":
 			if err := appendLoonXhttp(result, proxy); err != nil {
 				return "", err
@@ -530,8 +553,10 @@ func (p *LoonProducer) vless(proxy Proxy, _ bool) (string, error) {
 		result.Append(",transport=tcp")
 	}
 
-	// tls
-	result.AppendIfPresent(",over-tls=%v", "tls")
+	// tls;gRPC 的 over-tls 已在 transport 里写过
+	if !isGrpc {
+		result.AppendIfPresent(",over-tls=%v", "tls")
+	}
 
 	// tls verification
 	result.AppendIfPresent(",skip-cert-verify=%v", "skip-cert-verify")
@@ -549,9 +574,9 @@ func (p *LoonProducer) vless(proxy Proxy, _ bool) (string, error) {
 		result.AppendIfPresent(",short-id=%s", "reality-opts.short-id")
 	} else {
 		// SNI - compatible with both SubStore's "sni" and miaomiaowu's "servername"
-		// XHTTP 下 Loon 用 sni= 而不是 tls-name=(上游 92ea17c8)
+		// gRPC / XHTTP 下 Loon 用 sni= 而不是 tls-name=(上游 92ea17c8 / 08b272c5)
 		if sni := GetSNI(proxy); sni != "" {
-			if isXhttp {
+			if isGrpc || isXhttp {
 				result.Append(fmt.Sprintf(",sni=%s", sni))
 			} else {
 				result.Append(fmt.Sprintf(",tls-name=%s", sni))
@@ -572,11 +597,12 @@ func (p *LoonProducer) vless(proxy Proxy, _ bool) (string, error) {
 		result.Append(",udp=true")
 	}
 
-	// tls-profile 只在 TLS / REALITY 时输出;alpn 另外在 XHTTP 时也输出(上游 92ea17c8)
+	// tls-profile 只在 TLS / REALITY 时输出;alpn 另外在 XHTTP 时也输出(上游 92ea17c8),
+	// gRPC 的 alpn 已在 transport 里写过(上游 08b272c5)
 	if GetBool(proxy, "tls") || IsPresent(proxy, "reality-opts") {
 		appendLoonTLSProfile(result, proxy)
 	}
-	if GetBool(proxy, "tls") || IsPresent(proxy, "reality-opts") || isXhttp {
+	if !isGrpc && (GetBool(proxy, "tls") || IsPresent(proxy, "reality-opts") || isXhttp) {
 		appendLoonAlpn(result, proxy)
 	}
 
@@ -1031,7 +1057,6 @@ func (p *LoonProducer) appendShadowTLS(result *Result, proxy Proxy) error {
 	}
 	return nil
 }
-
 
 // loonFormatVmessSecurity 镜像 JS 的 formatLoonVmessSecurity。
 //
