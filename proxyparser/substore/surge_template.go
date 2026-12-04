@@ -412,8 +412,10 @@ func BuildCompleteSurgeConfig(
 	var lines []surgeProxyLine
 	inputNames := make([]string, 0, len(proxies))
 	outputNames := make(map[string]bool, len(proxies))
+	// 原名 → 输出名:ProduceOne 会清洗节点名(去 = , 和当注释用的 # ; //),组 / 规则 / underlying-proxy
+	// 里引用的还是原名,要换成同一个新名字,否则引用不到节点
+	rename := make(map[string]string)
 	for _, proxy := range proxies {
-		// 取原名:ProduceOne 会清洗名字里的 = 和 ,,而组里引用的是原名
 		name := GetString(proxy, "name")
 		inputNames = append(inputNames, name)
 		line, err := surgeProducer.ProduceOne(proxy, "", opts)
@@ -422,33 +424,53 @@ func BuildCompleteSurgeConfig(
 			continue
 		}
 		outputNames[name] = true
+		if newName := GetString(proxy, "name"); newName != name {
+			rename[name] = newName
+		}
 		lines = append(lines, surgeProxyLine{line: line, underlying: GetString(proxy, "underlying-proxy")})
 	}
 
 	groupRefs := make([]policyGroupMembers, len(clashConfig.ProxyGroups))
+	groupNames := make(map[string]bool, len(clashConfig.ProxyGroups))
 	for i, g := range clashConfig.ProxyGroups {
 		groupRefs[i] = policyGroupMembers{Name: g.Name, Members: g.Proxies}
+		groupNames[g.Name] = true
 	}
 	pruned := prunePolicyGroups(groupRefs, inputNames, outputNames)
+	// 与组同名的按组处理(同 prunePolicyGroups),不换名
+	for name := range rename {
+		if groupNames[name] {
+			delete(rename, name)
+		}
+	}
 
 	for _, l := range lines {
 		line := l.line
 		if l.underlying != "" && pruned.Dangling(l.underlying) {
 			// 前置节点没输出(或所在组被删):去掉悬空的 underlying-proxy
-			line = strings.Replace(line, ",underlying-proxy="+l.underlying, "", 1)
+			line = surgeReplaceUnderlying(line, l.underlying, "")
+		} else if to, ok := rename[l.underlying]; ok {
+			line = surgeReplaceUnderlying(line, l.underlying, to)
 		}
 		proxyBuilder.WriteString("\n")
 		proxyBuilder.WriteString(line)
 	}
 	sections = append(sections, proxyBuilder.String())
 
-	// 3. Build Proxy Group section(被剔空的组整组删掉,其余组去掉悬空成员)
+	// 3. Build Proxy Group section(被剔空的组整组删掉,其余组去掉悬空成员,成员换成清洗后的节点名)
 	keptGroups := make([]ClashProxyGroup, 0, len(clashConfig.ProxyGroups))
 	for i, g := range clashConfig.ProxyGroups {
 		if pruned.Removed[g.Name] {
 			continue
 		}
-		g.Proxies = pruned.Members[i]
+		members := make([]string, len(pruned.Members[i]))
+		for j, m := range pruned.Members[i] {
+			if to, ok := rename[m]; ok {
+				m = to
+			}
+			members[j] = m
+		}
+		g.Proxies = members
 		keptGroups = append(keptGroups, g)
 	}
 	aclGroups := ConvertClashProxyGroupsToSurge(keptGroups)
@@ -465,8 +487,8 @@ func BuildCompleteSurgeConfig(
 	ruleBuilder.WriteString("[Rule]")
 	for _, rule := range surgeRules {
 		ruleBuilder.WriteString("\n")
-		// 目标策略悬空(组被删 / 指向没输出的节点)→ DIRECT
-		ruleBuilder.WriteString(rewriteDanglingRulePolicy(rule, pruned.Dangling))
+		// 目标策略悬空(组被删 / 指向没输出的节点)→ DIRECT;直接指向节点的换成清洗后的名字
+		ruleBuilder.WriteString(surgeRenameRulePolicy(rewriteDanglingRulePolicy(rule, pruned.Dangling), rename))
 	}
 	sections = append(sections, ruleBuilder.String())
 
