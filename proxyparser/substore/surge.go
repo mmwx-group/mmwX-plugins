@@ -236,7 +236,10 @@ func (p *SurgeProducer) trojan(proxy Proxy) (string, error) {
 	result.AppendIfPresent(`,password="%s"`, "password")
 	p.appendIPVersion(result, proxy)
 	p.appendCommonOptions(result, proxy)
-	p.handleTransport(result, proxy, false)
+	// 传输 Surge 不支持(gRPC 等)时跳过整条;从前忽略了这个错误,gRPC 节点被当成 TCP 输出,导得进去却连不上
+	if err := p.handleTransport(result, proxy, false); err != nil {
+		return "", err
+	}
 	p.appendTLS(result, proxy)
 	p.appendShadowTLS(result, proxy)
 
@@ -276,7 +279,9 @@ func (p *SurgeProducer) vmess(proxy Proxy, includeUnsupported bool) (string, err
 	}
 	p.appendIPVersion(result, proxy)
 	p.appendCommonOptions(result, proxy)
-	p.handleTransport(result, proxy, includeUnsupported)
+	if err := p.handleTransport(result, proxy, includeUnsupported); err != nil {
+		return "", err
+	}
 
 	// AEAD
 	if IsPresent(proxy, "aead") {

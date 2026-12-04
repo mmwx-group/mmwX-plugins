@@ -460,7 +460,9 @@ func (p *LoonProducer) vless(proxy Proxy, _ bool) (string, error) {
 	if isXhttp && GetString(proxy, "flow") != "" {
 		return "", fmt.Errorf("VLESS XHTTP does not support flow")
 	}
-	if !isXhttp && IsPresent(proxy, "flow") {
+	// flow 为空串等于没写:解析 vless:// 链接时总会写 flow(链接里没有就是 ""),从前按「存在」判断,
+	// 不带 flow 的普通 VLESS(ws / tls 等)在 Loon 订阅里整条被丢
+	if !isXhttp && GetString(proxy, "flow") != "" {
 		flow := GetString(proxy, "flow")
 		if flow == "xtls-rprx-vision" {
 			isXtls = true
