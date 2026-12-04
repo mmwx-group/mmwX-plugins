@@ -18,7 +18,7 @@ func TestLoonSnellUpstream92ea17c8(t *testing.T) {
 			`Loon v4=snell,example.com,6160,"key,with=comma",version=4,udp=false`},
 		{Proxy{"type": "snell", "name": "Loon v5", "server": "example.com", "port": 6161, "psk": "secret", "version": 5,
 			"obfs-opts": map[string]interface{}{"mode": "http", "host": "cdn.example.com", "path": "/a,b?c=d"},
-			"udp": true, "block-quic": "off", "ip-version": "ipv4-prefer", "server-dns": []interface{}{"system", "2001:db8::53"}},
+			"udp":       true, "block-quic": "off", "ip-version": "ipv4-prefer", "server-dns": []interface{}{"system", "2001:db8::53"}},
 			`Loon v5=snell,example.com,6161,"secret",version=5,obfs=http,obfs-host=cdn.example.com,obfs-uri="/a,b?c=d",udp=true,block-quic=false,ip-mode=prefer-v4,server-dns="system,2001:db8::53"`},
 		{Proxy{"type": "snell", "name": "Loon block", "server": "example.com", "port": 6161, "psk": "secret", "version": 5, "udp": false, "block-quic": "on"},
 			`Loon block=snell,example.com,6161,"secret",version=5,udp=false,block-quic=true`},
@@ -135,11 +135,13 @@ func TestLoonXhttpUnsupported(t *testing.T) {
 	for _, proxy := range []Proxy{
 		// 非 AEAD 的 VMess
 		{"type": "vmess", "name": "a", "server": "s", "port": 1, "uuid": "u", "network": "xhttp", "alterId": 1},
-		// VLESS XHTTP 不能带 flow
+		// 没开 VLESS Encryption 的 Vision 只能走 TCP(上游 85948dcf)
 		{"type": "vless", "name": "b", "server": "s", "port": 1, "uuid": "u", "network": "xhttp", "flow": "xtls-rprx-vision"},
-		// 下行分离
+		// 下行分离带 plugin / shadow-tls(上游 85948dcf 起下行分离本身支持了)
 		{"type": "vless", "name": "c", "server": "s", "port": 1, "uuid": "u", "network": "xhttp",
-			"xhttp-opts": map[string]interface{}{"download-settings": map[string]interface{}{"server": "d"}}},
+			"xhttp-opts": map[string]interface{}{"download-settings": map[string]interface{}{"server": "d", "plugin": "shadow-tls"}}},
+		{"type": "vless", "name": "c2", "server": "s", "port": 1, "uuid": "u", "network": "xhttp",
+			"xhttp-opts": map[string]interface{}{"download-settings": map[string]interface{}{"server": "d", "shadow-tls-opts": map[string]interface{}{"password": "x"}}}},
 		// 选项里有双引号写不进 Loon 的一行
 		{"type": "vless", "name": "d", "server": "s", "port": 1, "uuid": "u", "network": "xhttp",
 			"xhttp-opts": map[string]interface{}{"path": `/a"b`}},

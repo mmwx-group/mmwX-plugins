@@ -11,29 +11,38 @@ import (
 // Loon 的 Snell(v4 / v5)与 VLESS / VMess(AEAD)/ Trojan 的 XHTTP 传输,跟上游 Sub-Store 92ea17c8(2026-11-19)。
 // 从前 Loon producer 没有 snell 分支,Snell 节点一律被当成不支持的协议跳过,Loon 订阅里没有它们。
 
-// loonXhttpFields Loon 的 xhttp-<键> → clash xhttp-opts 里的字段(上游 LOON_XHTTP_FIELDS,顺序照抄)。
-var loonXhttpFields = [][2]string{
-	{"mode", "mode"},
-	{"uplink-method", "uplink-http-method"},
-	{"min-post-interval-ms", "sc-min-posts-interval-ms"},
-	{"max-post-bytes", "sc-max-each-post-bytes"},
-	{"uplink-data-placement", "uplink-data-placement"},
-	{"uplink-data-key", "uplink-data-key"},
-	{"uplink-chunk-size", "uplink-chunk-size"},
-	{"padding-bytes", "x-padding-bytes"},
-	{"padding-obfs-mode", "x-padding-obfs-mode"},
-	{"padding-placement", "x-padding-placement"},
-	{"padding-key", "x-padding-key"},
-	{"padding-header", "x-padding-header"},
-	{"padding-method", "x-padding-method"},
-	{"no-grpc-header", "no-grpc-header"},
-	{"session-id-placement", "session-placement"},
-	{"session-id-key", "session-key"},
-	{"session-id-table", "session-table"},
-	{"session-id-length", "session-length"},
-	{"seq-placement", "seq-placement"},
-	{"seq-key", "seq-key"},
-}
+// loonXhttpFields Loon 的 xhttp-<键> → clash xhttp-opts 里的字段路径(上游 LOON_XHTTP_FIELDS,顺序照抄):
+// 上行选项、xmux-*(reuse-settings.*),再是 download-*(download-settings.*,上游 85948dcf)。
+var loonXhttpFields = func() [][2]string {
+	fields := [][2]string{
+		{"mode", "mode"},
+		{"uplink-method", "uplink-http-method"},
+		{"min-post-interval-ms", "sc-min-posts-interval-ms"},
+		{"max-post-bytes", "sc-max-each-post-bytes"},
+		{"uplink-data-placement", "uplink-data-placement"},
+		{"uplink-data-key", "uplink-data-key"},
+		{"uplink-chunk-size", "uplink-chunk-size"},
+	}
+	fields = append(fields, loonXhttpPaddingFields...)
+	fields = append(fields, [2]string{"no-grpc-header", "no-grpc-header"})
+	fields = append(fields, loonXhttpSessionFields...)
+	fields = append(fields,
+		[2]string{"session-id-table", "session-table"},
+		[2]string{"session-id-length", "session-length"},
+		[2]string{"seq-placement", "seq-placement"},
+		[2]string{"seq-key", "seq-key"},
+	)
+	fields = append(fields, loonXhttpXmuxFields...)
+	var download [][2]string
+	download = append(download, loonXhttpDownloadFields...)
+	download = append(download, loonXhttpXmuxFields...)
+	download = append(download, loonXhttpPaddingFields...)
+	download = append(download, loonXhttpSessionFields...)
+	for _, f := range download {
+		fields = append(fields, [2]string{"download-" + f[0], "download-settings." + f[1]})
+	}
+	return fields
+}()
 
 // loonValueText 选项值的文本:数字不出现科学计数法,布尔照写。
 func loonValueText(v interface{}) string {
@@ -122,36 +131,44 @@ func (p *LoonProducer) snell(proxy Proxy) (string, error) {
 	return result.String(), nil
 }
 
-// appendLoonXhttp transport=xhttp + path / host + xhttp-* 选项 + 其余请求头(上游 appendXhttp)。
-// Loon 的 XHTTP 没有下行分离(download-settings),带了就报错跳过。
+// appendLoonXhttp transport=xhttp + path / host + alpn + xhttp-* 选项 + 其余请求头(上游 appendXhttp)。
+// 下行分离(download-settings)写成 xhttp-download-* 一组(上游 85948dcf),带 plugin / shadow-tls 的拒绝;
+// alpn 只留 http/1.1 / h2 / h3 并在这里写,调用方不再重复输出(上游 fbd4230c / 838bf242)。
 func appendLoonXhttp(result *Result, proxy Proxy) error {
-	xhttp := GetMap(proxy, "xhttp-opts")
-	if xhttp != nil && xhttp["download-settings"] != nil {
-		return fmt.Errorf("Loon XHTTP does not support download-settings")
-	}
-	headers := map[string]interface{}{}
+	xhttp := xhttpAnyMap(proxy["xhttp-opts"])
+	var download map[string]interface{}
 	if xhttp != nil {
-		if h := GetMap(xhttp, "headers"); h != nil {
-			headers = h
+		download = xhttpAnyMap(xhttp["download-settings"])
+	}
+	if download != nil && (loonTruthy(download["plugin"]) || loonTruthy(download["shadow-tls-opts"])) {
+		return fmt.Errorf("Loon XHTTP download-settings do not support plugins")
+	}
+	protocols, httpVersion, err := loonXhttpAlpnSettings(proxy, false)
+	if err != nil {
+		return err
+	}
+	var downloadProtocols []string
+	downloadVersion := ""
+	if download != nil {
+		if downloadProtocols, downloadVersion, err = loonXhttpAlpnSettings(download, true); err != nil {
+			return err
 		}
 	}
-	// 请求头按名字排序,输出稳定(JS 是对象插入顺序,Go map 无序)
-	headerKeys := make([]string, 0, len(headers))
-	for k := range headers {
-		headerKeys = append(headerKeys, k)
+	if err := loonValidateXhttpXmux(xhttp, download, httpVersion, downloadVersion); err != nil {
+		return err
 	}
-	sort.Strings(headerKeys)
 
-	var host interface{}
-	if xhttp != nil && xhttp["host"] != nil {
-		host = xhttp["host"]
-	} else {
-		for _, k := range headerKeys {
-			if strings.EqualFold(k, "host") {
-				host = headers[k]
-				break
-			}
+	options := xhttp
+	if download != nil {
+		downloadOptions, err := loonXhttpDownloadOptions(proxy, download, downloadProtocols)
+		if err != nil {
+			return err
 		}
+		options = make(map[string]interface{}, len(xhttp))
+		for k, v := range xhttp {
+			options[k] = v
+		}
+		options["download-settings"] = downloadOptions
 	}
 
 	result.Append(",transport=xhttp")
@@ -162,7 +179,7 @@ func appendLoonXhttp(result *Result, proxy Proxy) error {
 	for _, kv := range []struct {
 		key string
 		val interface{}
-	}{{"path", path}, {"host", host}} {
+	}{{"path", path}, {"host", loonXhttpHost(xhttp)}} {
 		if kv.val == nil {
 			continue
 		}
@@ -172,29 +189,45 @@ func appendLoonXhttp(result *Result, proxy Proxy) error {
 		}
 		result.Append(fmt.Sprintf(",%s=%s", kv.key, text))
 	}
-	if xhttp != nil {
-		for _, f := range loonXhttpFields {
-			v, ok := xhttp[f[1]]
-			if !ok || v == nil {
-				continue
-			}
-			text, err := loonFormatValue(v, false)
-			if err != nil {
-				return err
-			}
-			result.Append(fmt.Sprintf(",xhttp-%s=%s", f[0], text))
-		}
+	if len(protocols) > 0 {
+		result.Append(`,alpn="` + strings.Join(protocols, ",") + `"`)
 	}
-	for _, k := range headerKeys {
-		v := headers[k]
-		if strings.EqualFold(k, "host") || v == nil {
+	for _, f := range loonXhttpFields {
+		v := loonXhttpGet(options, f[1])
+		if v == nil {
 			continue
 		}
-		text, err := loonFormatValue(k+": "+loonValueText(v), true)
+		text, err := loonFormatValue(v, f[0] == "download-alpn")
 		if err != nil {
 			return err
 		}
-		result.Append(",xhttp-header=" + text)
+		result.Append(fmt.Sprintf(",xhttp-%s=%s", f[0], text))
+	}
+	for _, h := range []struct {
+		option  string
+		headers map[string]interface{}
+	}{{"xhttp-header", xhttpAnyMap(loonXhttpGet(xhttp, "headers"))}, {"xhttp-download-header", xhttpAnyMap(loonXhttpGet(download, "headers"))}} {
+		for _, k := range loonSortedKeys(h.headers) {
+			v := h.headers[k]
+			if strings.EqualFold(k, "host") || v == nil {
+				continue
+			}
+			text, err := loonFormatValue(k+": "+loonValueText(v), true)
+			if err != nil {
+				return err
+			}
+			result.Append(fmt.Sprintf(",%s=%s", h.option, text))
+		}
 	}
 	return nil
+}
+
+// loonSortedKeys 按名字排序的键(请求头输出要稳定:JS 是对象插入顺序,Go map 无序)。
+func loonSortedKeys(m map[string]interface{}) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }

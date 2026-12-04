@@ -313,9 +313,9 @@ func (p *LoonProducer) trojan(proxy Proxy) (string, error) {
 		result.Append(",udp=true")
 	}
 
-	// tls-profile / alpn;gRPC 的 alpn 已在 transport 里写过(上游 08b272c5)
+	// tls-profile / alpn;gRPC / XHTTP 的 alpn 已在 transport 里写过(上游 08b272c5 / fbd4230c)
 	appendLoonTLSProfile(result, proxy)
-	if !isGrpc {
+	if !isGrpc && !isXhttp {
 		appendLoonAlpn(result, proxy)
 	}
 
@@ -451,12 +451,11 @@ func (p *LoonProducer) vmess(proxy Proxy, _ bool) (string, error) {
 		result.Append(",udp=true")
 	}
 
-	// tls-profile 只在 TLS / REALITY 时输出;alpn 另外在 XHTTP 时也输出(上游 92ea17c8),
-	// gRPC 的 alpn 已在 transport 里写过(上游 08b272c5)
+	// tls-profile / alpn 只在 TLS / REALITY 时输出;gRPC / XHTTP 的 alpn 已在 transport 里写过(上游 08b272c5 / fbd4230c)
 	if GetBool(proxy, "tls") || IsPresent(proxy, "reality-opts") {
 		appendLoonTLSProfile(result, proxy)
 	}
-	if !isGrpc && (GetBool(proxy, "tls") || IsPresent(proxy, "reality-opts") || isXhttp) {
+	if !isGrpc && !isXhttp && (GetBool(proxy, "tls") || IsPresent(proxy, "reality-opts")) {
 		appendLoonAlpn(result, proxy)
 	}
 
@@ -611,12 +610,11 @@ func (p *LoonProducer) vless(proxy Proxy, _ bool) (string, error) {
 		result.Append(",udp=true")
 	}
 
-	// tls-profile 只在 TLS / REALITY / Vision 时输出;alpn 另外在 XHTTP 时也输出(上游 92ea17c8),
-	// gRPC 的 alpn 已在 transport 里写过(上游 08b272c5)
+	// tls-profile / alpn 只在 TLS / REALITY / Vision 时输出;gRPC / XHTTP 的 alpn 已在 transport 里写过(上游 08b272c5 / fbd4230c)
 	if GetBool(proxy, "tls") || isReality || isXtls {
 		appendLoonTLSProfile(result, proxy)
 	}
-	if !isGrpc && (GetBool(proxy, "tls") || isReality || isXtls || isXhttp) {
+	if !isGrpc && !isXhttp && (GetBool(proxy, "tls") || isReality || isXtls) {
 		appendLoonAlpn(result, proxy)
 	}
 

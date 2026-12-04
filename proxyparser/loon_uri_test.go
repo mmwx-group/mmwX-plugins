@@ -106,3 +106,29 @@ func TestLoonVlessEncryptionShareLinks(t *testing.T) {
 		}
 	}
 }
+
+// 上游 85948dcf / f01b6ad7「exports unquoted Loon VLESS Encryption public keys with independent XHTTP download」:
+// vless:// 链接 extra 里的 downloadSettings 写成 xhttp-download-*;extra 里的请求头(解析成 map[string]string)也要写。
+func TestLoonVlessXhttpDownloadShareLink(t *testing.T) {
+	key := strings.Repeat("A", 43)
+	extra := url.QueryEscape(`{"headers":{"X-Trace":"a"},"downloadSettings":{"address":"download.example.com","port":8443,"security":"tls"}}`)
+	out, err := loonFromURI(t, "vless://"+loonURITestUUID+"@upload.example.com:443?type=xhttp&mode=stream-up&security=tls&encryption=mlkem768x25519plus.native.0rtt."+key+"&extra="+extra+"#Split")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		",xhttp-download-server=download.example.com,xhttp-download-port=8443,xhttp-download-over-tls=true",
+		`,xhttp-header="X-Trace: a"`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("缺 %s:\n%s", want, out)
+		}
+	}
+	found := false
+	for _, part := range strings.Split(out, ",") {
+		found = found || part == "encryption-public-keys="+key
+	}
+	if !found {
+		t.Fatalf("encryption-public-keys 应不加引号:\n%s", out)
+	}
+}
