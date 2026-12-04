@@ -8,10 +8,11 @@ import (
 
 // mieru Loon 的 Mieru 节点,跟上游 Sub-Store 85948dcf(2026-11-23):
 //
-//	名称=mieru,服务器,端口,"用户名","密码"[,udp=true][,block-quic=..][,ip-mode=..]
+//	名称=mieru,服务器,端口,"用户名","密码"[,udp=true][,block-quic=..][,traffic-pattern=..][,ip-mode=..]
 //
-// Loon 只支持 TCP 传输、单个端口,没有 multiplexing / handshake-mode / mtu / traffic-pattern 选项
-// (上游同样不输出);UDP 传输、TLS / REALITY 报错跳过。用户名、密码各 1–64 个 UTF-8 字节。
+// Loon 只支持 TCP 传输、单个端口,没有 multiplexing / handshake-mode / mtu 选项(上游同样不输出);
+// traffic-pattern 上游 cf8c0bb9 起照写,写之前校验是标准 Base64 的 TrafficPattern protobuf,坏的整条跳过。
+// UDP 传输、TLS / REALITY 报错跳过。用户名、密码各 1–64 个 UTF-8 字节。
 // 从前 Loon producer 没有 mieru 分支,Mieru 节点在 Loon 订阅里一律被跳过。
 func (p *LoonProducer) mieru(proxy Proxy) (string, error) {
 	if transport := strings.TrimSpace(GetAnyString(proxy, "transport")); transport != "" && !strings.EqualFold(transport, "TCP") {
@@ -57,6 +58,13 @@ func (p *LoonProducer) mieru(proxy Proxy) (string, error) {
 		result.Append(",udp=true")
 	}
 	p.appendBlockQuic(result, proxy)
+	if v := proxy["traffic-pattern"]; v != nil && v != "" {
+		trafficPattern, err := loonMieruTrafficPattern(v)
+		if err != nil {
+			return "", err
+		}
+		result.Append(",traffic-pattern=" + trafficPattern)
+	}
 	p.appendIPVersion(result, proxy)
 	return result.String(), nil
 }

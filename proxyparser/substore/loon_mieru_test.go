@@ -28,9 +28,11 @@ func TestLoonMieruUpstream85948dcf(t *testing.T) {
 		// 服务器地址去首尾空白
 		{base(Proxy{"server": " example.com "}), `Mieru=mieru,example.com,8443,"user","pass"`},
 		{base(Proxy{"server": " 2001:db8::1 "}), `Mieru=mieru,[2001:db8::1],8443,"user","pass"`},
-		// transport 大小写不敏感;Loon 没有的 multiplexing / handshake-mode / mtu / traffic-pattern 不输出
-		{base(Proxy{"transport": "tcp", "multiplexing": "MULTIPLEXING_LOW", "handshake-mode": "HANDSHAKE_NO_WAIT", "mtu": 1400, "traffic-pattern": "xyz", "block-quic": "on"}),
-			`Mieru=mieru,example.com,8443,"user","pass",block-quic=true`},
+		// transport 大小写不敏感;Loon 没有的 multiplexing / handshake-mode / mtu 不输出,traffic-pattern 照写(上游 cf8c0bb9)
+		{base(Proxy{"transport": "tcp", "multiplexing": "MULTIPLEXING_LOW", "handshake-mode": "HANDSHAKE_NO_WAIT", "mtu": 1400, "traffic-pattern": "CI+/AQ==", "block-quic": "on"}),
+			`Mieru=mieru,example.com,8443,"user","pass",block-quic=true,traffic-pattern=CI+/AQ==`},
+		// traffic-pattern 为空串等于没写
+		{base(Proxy{"traffic-pattern": ""}), `Mieru=mieru,example.com,8443,"user","pass"`},
 		// 端口:JSON 数字(float64)、字符串都认,边界 1 / 65535
 		{base(Proxy{"port": float64(1)}), `Mieru=mieru,example.com,1,"user","pass"`},
 		{base(Proxy{"port": "65535"}), `Mieru=mieru,example.com,65535,"user","pass"`},

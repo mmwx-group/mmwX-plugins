@@ -1,6 +1,8 @@
 package proxyparser
 
 import (
+	"encoding/base64"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -45,5 +47,30 @@ func TestLoonVlessGrpcShareLink(t *testing.T) {
 	}
 	if want := `T=trojan,example.com,443,"secret",transport=grpc,grpc-service-name=svc,over-tls=true`; !strings.HasPrefix(out, want) {
 		t.Fatalf("Trojan gRPC:\n got  %s\n want 前缀 %s", out, want)
+	}
+}
+
+// 上游 cf8c0bb9「round-trips Loon Hysteria 2 Gecko passwords that require Base64」:hy2:// / hysteria2:// 链接里
+// gecko 密码含双引号或控制字符时写 gecko-password-base64;mierus:// 的 traffic-pattern 照写。
+func TestLoonHysteria2GeckoAndMieruPatternShareLinks(t *testing.T) {
+	for _, c := range []struct{ scheme, password string }{
+		{"hy2", ` 密,"码" `},
+		{"hysteria2", "control" + string(rune(9)) + "chars" + string(rune(10)) + string(rune(0))},
+	} {
+		out, err := loonFromURI(t, c.scheme+"://secret@hy2.example.com:443/?obfs=gecko&obfs-password="+url.QueryEscape(c.password)+"#Hy2")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := ",gecko-password-base64=" + base64.StdEncoding.EncodeToString([]byte(c.password)); !strings.Contains(out, want) || strings.Contains(out, ",gecko-password=") {
+			t.Fatalf("%s: 应写 %s:\n%s", c.scheme, want, out)
+		}
+	}
+
+	out, err := loonFromURI(t, "mierus://user:pass@example.com?port=8443&protocol=TCP&traffic-pattern="+url.QueryEscape("CI+/AQ==")+"#URI")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `URI=mieru,example.com,8443,"user","pass",udp=true,traffic-pattern=CI+/AQ==`; out != want {
+		t.Fatalf("\n got  %s\n want %s", out, want)
 	}
 }

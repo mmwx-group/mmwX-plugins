@@ -5,6 +5,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 )
 
 // Loon 的 Snell(v4 / v5)与 VLESS / VMess(AEAD)/ Trojan 的 XHTTP 传输,跟上游 Sub-Store 92ea17c8(2026-11-19)。
@@ -48,6 +49,12 @@ func loonValueText(v interface{}) string {
 	}
 }
 
+// loonNeedsQuote 上游的 /[,\s]/:逗号或 JS 正则里的空白字符
+// (JS 的 \s 比 Go 的 unicode.IsSpace 多 U+FEFF、少 U+0085)。
+func loonNeedsQuote(r rune) bool {
+	return r == ',' || r == '\uFEFF' || (unicode.IsSpace(r) && r != '\u0085')
+}
+
 // loonFormatValue Loon 选项值:带逗号 / 空白 / 空串(或要求加引号)时套双引号;
 // 含双引号或换行的没法写进 Loon 的一行配置,报错跳过这个节点(上游 formatLoonValue)。
 func loonFormatValue(v interface{}, quoted bool) (string, error) {
@@ -55,7 +62,7 @@ func loonFormatValue(v interface{}, quoted bool) (string, error) {
 	if strings.ContainsAny(text, "\"\r\n") {
 		return "", fmt.Errorf("unsupported characters in Loon option")
 	}
-	if quoted || text == "" || strings.ContainsAny(text, ", \t") {
+	if quoted || text == "" || strings.ContainsFunc(text, loonNeedsQuote) {
 		return `"` + text + `"`, nil
 	}
 	return text, nil

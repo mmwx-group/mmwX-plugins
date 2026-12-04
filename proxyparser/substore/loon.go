@@ -1,9 +1,11 @@
 package substore
 
 import (
+	"encoding/base64"
 	"fmt"
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 // LoonProducer implements Loon format converter
@@ -821,8 +823,17 @@ func (p *LoonProducer) wireguard(proxy Proxy) (string, error) {
 }
 
 func (p *LoonProducer) hysteria2(proxy Proxy) (string, error) {
-	if IsPresent(proxy, "obfs-password") && GetString(proxy, "obfs") != "salamander" {
-		return "", fmt.Errorf("only salamander obfs is supported")
+	// 混淆:Salamander 与 Gecko(上游 cf8c0bb9);Gecko 必须带密码,混淆密码为空等于没开
+	obfs := GetString(proxy, "obfs")
+	obfsPassword := ""
+	if v := proxy["obfs-password"]; v != nil {
+		obfsPassword = loonValueText(v)
+	}
+	if obfs == "gecko" && obfsPassword == "" {
+		return "", fmt.Errorf("Loon Hysteria 2 Gecko requires obfs-password")
+	}
+	if obfsPassword != "" && obfs != "salamander" && obfs != "gecko" {
+		return "", fmt.Errorf("Loon Hysteria 2 only supports Salamander and Gecko obfuscation")
 	}
 
 	result := NewResult(proxy)
@@ -841,9 +852,19 @@ func (p *LoonProducer) hysteria2(proxy Proxy) (string, error) {
 	result.AppendIfPresent(",tls-pubkey-sha256=%s", "tls-pubkey-sha256")
 	result.AppendIfPresent(",skip-cert-verify=%v", "skip-cert-verify")
 
-	// salamander obfs
-	if IsPresent(proxy, "obfs-password") && GetString(proxy, "obfs") == "salamander" {
-		result.Append(fmt.Sprintf(",salamander-password=%s", GetString(proxy, "obfs-password")))
+	// salamander-password / gecko-password:带逗号或空白时加引号,gecko 的一律加引号;
+	// gecko 密码含双引号或控制字符(写不进 Loon 的一行)时改写 gecko-password-base64(UTF-8 的 Base64)。
+	// salamander 密码含双引号或换行时整条跳过(上游 formatLoonValue 报错)
+	if obfsPassword != "" {
+		if obfs == "gecko" && strings.ContainsFunc(obfsPassword, loonGeckoNeedsBase64) {
+			result.Append(",gecko-password-base64=" + base64.StdEncoding.EncodeToString([]byte(obfsPassword)))
+		} else {
+			text, err := loonFormatValue(obfsPassword, obfs == "gecko")
+			if err != nil {
+				return "", err
+			}
+			result.Append(fmt.Sprintf(",%s-password=%s", obfs, text))
+		}
 	}
 
 	// tfo
@@ -937,6 +958,11 @@ func (p *LoonProducer) anytls(proxy Proxy) (string, error) {
 }
 
 // Helper methods
+
+// loonGeckoNeedsBase64 上游 /["\p{Cc}\u2028\u2029]/:双引号、C0 / C1 控制字符、行 / 段分隔符。
+func loonGeckoNeedsBase64(r rune) bool {
+	return r == '"' || unicode.IsControl(r) || r == '\u2028' || r == '\u2029'
+}
 
 // appendLoonTLSProfile Loon 的 tls-profile(上游 Sub-Store 3078e159 / 07d94ef9 / e08f1b19):
 // 写了合法的 _loon_tls_profile 就用它;否则 REALITY 开了 mlkem 时按指纹取 safari-ios-26 / chrome147,
