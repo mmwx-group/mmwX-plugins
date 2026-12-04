@@ -116,6 +116,8 @@ func (p *LoonProducer) produceOne(proxy Proxy, outputType string, opts *ProduceO
 		return p.socks5(proxy)
 	case "wireguard":
 		return p.wireguard(proxy)
+	case "tailscale":
+		return p.tailscale(proxy)
 	case "hysteria2":
 		return p.hysteria2(proxy)
 	case "mieru":
