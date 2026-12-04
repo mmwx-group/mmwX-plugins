@@ -93,7 +93,7 @@ description: 妙妙屋X服务器上的运维杂项——装 / 卸 Cloudflare WAR
 2. `nginx_security_status`(`scope=servers`,可 `refresh: true` 强制重查,否则缓存 5 分钟):每台的 nginx 版本、`vulnerable`、`outdated`、`can_upgrade`(false 时 `reason`:不是面板装的 / agent 太旧 / 离线等)。
 3. 挑 `can_upgrade=true` 的,和用户确认后 `nginx_security_upgrade`(`server_ids`,`confirm: true`):后台**逐台串行**编译,吃满 CPU,每台几分钟;升级时 nginx 重启,走 nginx 的 WSS、偷自己伪装站会短暂中断。已有一批在跑回 409。
 4. `nginx_security_status`(`scope=batch`)看进度:每台 `state`(`pending` / `running` / `success` / `failed`)、`message`、最后几行日志。
-5. 主控本机的 nginx 不在这个工具范围内,请用户在面板里升级。
+5. 主控本机的 nginx:`nginx_security_status`(`scope=overview`)里看它的情况;没有专用工具,和用户确认后 `api_call`(`POST /api/admin/nginx-security/master-upgrade`,`confirm: true`)启动后台升级,不能升级时回 409 并说明原因;进度用 `api_call`(`GET /api/admin/nginx-security/master-upgrade`)看。升级时主控 nginx 会重启,经它访问的面板(和 MCP)会短暂断开。也可以请用户在面板里点升级。
 
 ## 注意
 

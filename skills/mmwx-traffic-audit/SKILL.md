@@ -67,7 +67,9 @@ description: 在妙妙屋X里核对流量账——某个用户的流量为什么
 
 1. `traffic_leak_list`:列出超额 / 禁用时凭据已被摘掉,之后却又跑出超过 20 MB 流量的对象(首页「需要处理」最前面那块红色)。每条:`subject`、`kind`(`over_limit` 用户超额 / `assignment` 某份独立套餐超额 / `disabled` 用户已禁用)、`username`、`package_name`、`leak_bytes`、`first_leak_at` / `last_leak_at`、`sources`(哪台服务器上哪个凭据 email 在跑,前 5 个)。
 2. 原因多半是凭据被别的流程(按库重建入站、整份重新下发等)加回了某台服务器。**系统只检测、不补救。**
-3. 处理:按 `sources` 定位到服务器和凭据 email → 在那台服务器上把这条凭据摘掉(没有专用 MCP 工具,请用户在面板该服务器的入站里删掉这个凭据)→ `traffic_leak_dismiss`(`subject`)以当前流量为新基准,之后再涨超过阈值会重新报。
+3. 处理:按 `sources` 定位到服务器和凭据 email → 在那台服务器上把这条凭据摘掉 → `traffic_leak_dismiss`(`subject`)以当前流量为新基准,之后再涨超过阈值会重新报。
+   - 摘凭据:先 `server_inbound_list`(`server_id`)找到这个 email 在哪个入站(tag),和用户确认后 `api_call`(`POST /api/admin/remote/inbounds`,`query` `{"server_id": <id>}`,body `{"action": "remove-client", "tag": "<入站tag>", "client": {"email": "<凭据email>"}}`,`confirm: true`)。socks / http 入站再在 `client` 里带 `"user": "<用户名>"`。只改那台 agent 上的入站。
+   - 备选:请用户在面板这台服务器的入站里删掉这条凭据。
 4. 对象恢复正常(放出来了 / 改了额度 / 删了)后会自动从清单消失,不用 dismiss。
 
 ## 给结论时

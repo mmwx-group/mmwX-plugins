@@ -27,7 +27,7 @@ description: 在妙妙屋X主控之间共享服务器(PRO)——拥有方把单�
 4. 日常:`server_share_list`(`server_id`)看每条分享的 `usage`(本周期 `used_bytes` / `quota_bytes` / `next_reset`)、`inbound_count`、`violation_count`、`bound_at`(空 = 还没人接入)。`assignment_id > 0` 的是共享套餐自动建的子分享,这里的单台工具改不了,去 B。
 5. 改限制:`server_share_set_limits`(`id` + `server_id` + 要改的 `limits` 字段 / `label`)。工具先读出现有限制再合并,没传的保持原样;要取消某项就显式传 0 / false / 空串。**立即生效**:额度重判,可能马上封锁或解封对方。
 6. **额度用完**会封掉对方在这台上的全部入站和转发:`server_share_set_limits`(`reset_usage: true`)清零本周期用量即解封;或调大 `traffic_quota_bytes`。
-7. **收紧限制后**查不合规:`server_share_violations`(`id`):每项 `kind`(`inbound` / `forward` / `tunnel`)、`id`、`protocol`、`port`、`reasons`。移除这些项目前没有 MCP 工具,请用户在面板「分享 → 不合规项」里处理。
+7. **收紧限制后**查不合规:`server_share_violations`(`id`):每项 `kind`(`inbound` / `forward` / `tunnel`)、`id`、`protocol`、`port`、`reasons`。移除:和用户确认后 `api_call`(`POST /api/admin/server-share/violations/remove`,`confirm: true`),body `{"id": <分享id>, "inbounds": ["<入站tag>"], "forwards": ["<转发规则id>"], "tunnels": ["<隧道id>"]}`,取 violations 里对应项的 `id`(都是字符串),只会删这条分享名下的东西;也可以请用户在面板「分享 → 不合规项」里点。
 8. **吊销**:`server_share_revoke`(`id`,`confirm: true`)。令牌立即失效,对方的转发、统计名单、额度封锁规则都撤掉;`delete_inbounds` 默认 `true` = 一并删对方建的入站 / 出站 / 路由规则(对方节点失效)。设 `false` 的话那些入站**还留在你的机器上继续跑流量**,一般不要这样。
 9. **换令牌**(泄露,或对方要换一台主控接入):`server_share_reset_token`(`id`,`confirm: true`)。旧令牌立即失效并解除绑定,对方已建的入站照跑,但换上新令牌之前管不了。
 
@@ -80,7 +80,7 @@ description: 在妙妙屋X主控之间共享服务器(PRO)——拥有方把单�
 1. `shared_server_package_add`(`owner_url` + `share_token` + `dry_run: true`)先预览:`is_package=false` 说明这是单台令牌,改用 `shared_server_add`;`info` 里有套餐名、额度、到期、服务器、限制。**预览同样会把令牌绑定到本主控**。
 2. 确认后正式接入(去掉 `dry_run`,可选 `prefix`、`create_group` 默认 `true` = 建一个以套餐名命名的服务器分组)。返回 `added[]` 和 `failed[]`,`failed` 最常见的原因是许可证服务器名额用完。
 3. 之后每 5 分钟和拥有方同步一次:套餐新加的服务器自动接入;本地删掉的不会再接回来。
-4. `shared_server_packages` 看状态:`last_sync_at` / `last_error`、`info.status`(`ok` / `quota` / `expired`)、`servers[].removed`。
+4. `shared_server_packages` 看状态:`last_sync_at` / `last_error`、`info.status`(`ok` / `quota` / `expired`)、`servers[].removed`。不想等 5 分钟:`api_call`(`POST /api/admin/remote-servers/shared-packages/sync`,body `{"id": <本地共享套餐id>}`,`confirm: true`)立刻同步一次。
 5. 不再跟踪:`shared_server_package_remove`(`id`,`confirm: true`)。`delete_servers` 默认 `false` = 只断开套餐同步,服务器和节点保留(仍是单台共享服务器);`true` = 连同服务器和节点一起从本地删(删不掉报错,套餐保留,可重试)。
 
 ### 接收方能做 / 不能做

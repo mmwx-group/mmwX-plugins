@@ -36,9 +36,13 @@ description: 在妙妙屋X里管理全局负载均衡器(服务管理 → 负载
 
 均衡器部署后只是 Xray 里多了一个 balancer,**要有路由规则指向它**才有流量。
 
-- **面板里引用(推荐)**:分流画板、路由子节点、整节点落地里都可以直接选负载均衡器,主控会自动维护规则。
-- **MCP 现有工具的范围**:`routed_outbound_create` 等子节点工具**没有**指定均衡器的参数,不能用它们建「指向均衡器的子节点」。
-- **用路由规则引用**:`server_routing_update`(`action=add_rule`,`confirm: true`)加一条 `balancerTag` 规则,如 `{"inboundTag":["<入站tag>"],"domain":["geosite:openai"],"balancerTag":"lb-3"}`。`add_rule` 追加在末尾,前面的兜底规则会先命中;要排到前面得 `server_routing_get` 读出全部规则后用 `action=set` 整份写回(把原有规则原样带上)。这样加的规则在 `references` 里显示为 `rule`。
+1. **首选:建一个指向均衡器的路由子节点**。`routed_outbound_create`(`parent_node_id` + `label` + `balancer_tag`)。
+   - `balancer_tag` 填**父节点所在服务器**上已部署的均衡器 tag(`load_balancer_deploy` 返回的,通常是 `lb-<均衡器ID>`)。所以先把均衡器部署到父节点所在的那台。
+   - 给了 `balancer_tag` 就不建出站,子节点的规则直接指向均衡器;它和 `from_node_id` / `outbound` 互斥。
+   - 再用 `package_toggle_node` 把子节点加进套餐,套餐里的用户才会走它。在 `references` 里显示为 `routed`。
+   - 子节点的其它规矩(label 格式、改名、删除)见 `mmwx-routed-outbound`。
+2. **备选:路由规则直接引用**(同一个入站上按域名分流等)。`server_routing_update`(`action=add_rule`,`confirm: true`)加一条 `balancerTag` 规则,如 `{"inboundTag":["<入站tag>"],"domain":["geosite:openai"],"balancerTag":"lb-3"}`。`add_rule` 追加在末尾,前面的兜底规则会先命中;要排到前面得 `server_routing_get` 读出全部规则后用 `action=set` 整份写回(把原有规则原样带上)。这样加的规则在 `references` 里显示为 `rule`。
+3. **备选:面板里引用**。分流画板、整节点落地里都可以直接选负载均衡器,主控会自动维护规则(分别显示为 `split` / `whole`)。
 
 ## D. 查谁在用它
 

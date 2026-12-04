@@ -59,6 +59,9 @@ description: 排查妙妙屋X的常见故障——节点离线、服务器掉线
 1. **预览订阅**:若用户报订阅内容异常,用 `template_v3_preview_with_tags`(`template_filename` + 可选 `selected_tags`)按面板里的节点渲染这份模板;`template_v3_analyze`(`subscription_filename` 或直接贴 `subscription_content`)看一份订阅的地区 / 标签分布;改模板前用 `template_v3_preview`(模板内容 + 节点)试渲染。
 2. `custom_rule_list` 看自定义分流是否影响了用户走向(命中 DIRECT 错路等)。
 
+## E. 专用工具做不了时
+专用工具里找不到的操作(规则集、入口按时段上线、主控本机 nginx 升级、从入站摘掉单个凭据等),用 `api_routes` 找接口、`api_call` 调,规矩和例子见 `mmwx-api-fallback`。
+
 ## 注意
 - 先诊断、后动手;每个写操作前说明你将做什么。
 - 高危操作(重启服务、删用户等)需 `confirm: true`。

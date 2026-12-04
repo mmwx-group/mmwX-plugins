@@ -20,6 +20,7 @@ description: 在妙妙屋X里给节点加「路由出站子节点」——同一
 2. `routed_outbound_list`(`parent_id`)看父节点下已有哪些子节点,别重复建。
 3. `routed_outbound_create`:`parent_node_id` + `label` + `from_node_id`(落地节点 ID)。
    - **只给 `from_node_id` 就够了**:出站配置和凭据由主控按落地节点的真实入站推导。不要自己拼 `outbound`,除非落地不是本面板的节点。
+   - 想让这个子节点走负载均衡器:不给 `from_node_id`,改给 `balancer_tag`(父节点所在服务器上已部署的均衡器 tag,`load_balancer_deploy` 返回的),三者互斥。见 `mmwx-load-balancer`。
 4. 把新子节点加进套餐(`package_update` 的 nodes 里加上它的 ID),用户才用得到。
 
 ## B. 一次挂多个落地
