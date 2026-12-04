@@ -3,6 +3,8 @@ package substore
 import (
 	"encoding/hex"
 	"fmt"
+	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -86,6 +88,10 @@ func (p *QXProducer) produceOne(proxy Proxy, _ string, _ *ProduceOptions) (strin
 		result, err = p.vless(proxy)
 	case "anytls":
 		result, err = p.anytls(proxy)
+	case "hysteria2":
+		result, err = p.hysteria2(proxy)
+	case "mieru":
+		result, err = p.mieru(proxy)
 	default:
 		return "", fmt.Errorf("platform %s does not support proxy type: %s", targetPlatformQX, proxyType)
 	}
@@ -618,6 +624,125 @@ func (p *QXProducer) anytls(proxy Proxy) (string, error) {
 	// tag
 	result.Append(fmt.Sprintf(",tag=%s", GetString(proxy, "name")))
 
+	return result.String(), nil
+}
+
+// hysteria2 节点转 QuantumultX 格式(QX 1.9.0 起支持;对齐上游 Sub-Store 5c02ffc7 / 12968bf6):
+// 混淆只认 salamander / gecko,混淆密码至少 4 字节,gecko 必须带密码;跳端口 ports 的分号换成逗号,
+// 间隔只在 5–3600 秒的整数时输出;download-bandwidth 取 down 开头的数字。
+func (p *QXProducer) hysteria2(proxy Proxy) (string, error) {
+	obfs := strings.TrimSpace(GetString(proxy, "obfs"))
+	if obfs == "" {
+		obfs = "salamander"
+	}
+	if obfs != "salamander" && obfs != "gecko" {
+		return "", fmt.Errorf("platform %s Hysteria 2 only supports Salamander and Gecko obfuscation", targetPlatformQX)
+	}
+
+	result := NewResult(proxy)
+	result.Append(fmt.Sprintf("hysteria2=%s:%d", GetString(proxy, "server"), GetInt(proxy, "port")))
+	if IsPresent(proxy, "password") {
+		result.Append(fmt.Sprintf(",password=%s", GetAnyString(proxy, "password")))
+	}
+	if ports := strings.TrimSpace(GetAnyString(proxy, "ports")); ports != "" {
+		result.Append(fmt.Sprintf(",port-hopping=%s", strings.ReplaceAll(ports, ";", ",")))
+	}
+	if interval, err := strconv.Atoi(strings.TrimSpace(GetAnyString(proxy, "hop-interval"))); err == nil && interval >= 5 && interval <= 3600 {
+		result.Append(fmt.Sprintf(",port-hopping-interval=%d", interval))
+	}
+	if IsPresent(proxy, "obfs-password") {
+		obfsPassword := GetAnyString(proxy, "obfs-password")
+		if len(obfsPassword) < 4 {
+			return "", fmt.Errorf("platform %s Hysteria 2 %s-password must be at least 4 bytes", targetPlatformQX, obfs)
+		}
+		result.Append(fmt.Sprintf(",%s-password=%s", obfs, obfsPassword))
+	} else if obfs == "gecko" {
+		return "", fmt.Errorf("platform %s Hysteria 2 Gecko obfuscation requires gecko-password", targetPlatformQX)
+	}
+	if sni := GetSNI(proxy); sni != "" {
+		result.Append(fmt.Sprintf(",tls-host=%s", sni))
+	}
+	if val := GetString(proxy, "tls-pubkey-sha256"); val != "" {
+		result.Append(fmt.Sprintf(",tls-pubkey-sha256=%s", val))
+	}
+	if val := GetString(proxy, "tls-alpn"); val != "" {
+		result.Append(fmt.Sprintf(",tls-alpn=%s", val))
+	} else if val := qxEncodeAlpn(proxy["alpn"]); val != "" {
+		result.Append(fmt.Sprintf(",tls-alpn=%s", val))
+	}
+	if IsPresent(proxy, "tls-no-session-ticket") {
+		result.Append(fmt.Sprintf(",tls-no-session-ticket=%v", GetBool(proxy, "tls-no-session-ticket")))
+	}
+	if IsPresent(proxy, "tls-no-session-reuse") {
+		result.Append(fmt.Sprintf(",tls-no-session-reuse=%v", GetBool(proxy, "tls-no-session-reuse")))
+	}
+	if val := GetString(proxy, "tls-fingerprint"); val != "" {
+		result.Append(fmt.Sprintf(",tls-cert-sha256=%s", val))
+	}
+	if IsPresent(proxy, "skip-cert-verify") {
+		result.Append(fmt.Sprintf(",tls-verification=%v", !GetBool(proxy, "skip-cert-verify")))
+	}
+	if m := qxLeadingDigits.FindStringSubmatch(GetAnyString(proxy, "down")); m != nil {
+		result.Append(fmt.Sprintf(",download-bandwidth=%s", m[1]))
+	}
+	if IsPresent(proxy, "udp") {
+		result.Append(fmt.Sprintf(",udp-relay=%v", GetBool(proxy, "udp")))
+	}
+	if testURL := GetString(proxy, "test-url"); testURL != "" {
+		result.Append(fmt.Sprintf(",server_check_url=%s", testURL))
+	}
+	result.Append(fmt.Sprintf(",tag=%s", GetString(proxy, "name")))
+	return result.String(), nil
+}
+
+var qxLeadingDigits = regexp.MustCompile(`^\s*(\d+)`)
+
+// mieru 节点转 QuantumultX 格式(QX 1.9.0 起支持;对齐上游 Sub-Store d4937294):TCP 之上可再套 TLS / REALITY,
+// udp 为真时同时写 udp-over-tcp=true(UDP 走 TCP 隧道)。与上游不同的两处,和 Loon 那边一致:
+//   - transport 为 UDP 的节点跳过(QX 的 mieru 只有 TCP 传输,照写会连不上);
+//   - 端口范围节点妙妙屋X 下发前删掉了 port、只留 port-range,QX 只有单端口,取范围的第一个(服务端整个范围都在监听)。
+func (p *QXProducer) mieru(proxy Proxy) (string, error) {
+	if transport := strings.TrimSpace(GetAnyString(proxy, "transport")); transport != "" && !strings.EqualFold(transport, "TCP") {
+		return "", fmt.Errorf("platform %s Mieru requires TCP transport", targetPlatformQX)
+	}
+	portText := strings.TrimSpace(GetAnyString(proxy, "port"))
+	if !IsPresent(proxy, "port") {
+		first, _, _ := strings.Cut(GetAnyString(proxy, "port-range"), ",")
+		first, _, _ = strings.Cut(first, "-")
+		portText = strings.TrimSpace(first)
+	}
+	port, err := strconv.Atoi(portText)
+	if err != nil || port < 1 || port > 65535 {
+		return "", fmt.Errorf("platform %s Mieru port must be an integer from 1 to 65535", targetPlatformQX)
+	}
+
+	result := NewResult(proxy)
+	result.Append(fmt.Sprintf("mieru=%s:%d", GetString(proxy, "server"), port))
+	if IsPresent(proxy, "username") {
+		result.Append(fmt.Sprintf(",username=%s", GetAnyString(proxy, "username")))
+	}
+	if IsPresent(proxy, "password") {
+		result.Append(fmt.Sprintf(",password=%s", GetAnyString(proxy, "password")))
+	}
+	if IsPresent(proxy, "tls") {
+		result.Append(fmt.Sprintf(",over-tls=%v", GetBool(proxy, "tls")))
+	}
+	if p.needTLS(proxy) {
+		p.appendTLSOptions(result, proxy)
+	}
+	if IsPresent(proxy, "tfo") {
+		result.Append(fmt.Sprintf(",fast-open=%v", GetBool(proxy, "tfo")))
+	}
+	if IsPresent(proxy, "udp") {
+		result.Append(fmt.Sprintf(",udp-relay=%v", GetBool(proxy, "udp")))
+		if GetBool(proxy, "udp") {
+			result.Append(",udp-over-tcp=true")
+		}
+	}
+	if testURL := GetString(proxy, "test-url"); testURL != "" {
+		result.Append(fmt.Sprintf(",server_check_url=%s", testURL))
+	}
+	result.Append(fmt.Sprintf(",tag=%s", GetString(proxy, "name")))
 	return result.String(), nil
 }
 
