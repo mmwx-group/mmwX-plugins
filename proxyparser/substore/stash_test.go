@@ -5,6 +5,24 @@ import (
 	"testing"
 )
 
+func TestStashPreservesVLESSEncryption(t *testing.T) {
+	const encryption = "mlkem768x25519plus.native.1rtt.example-test-key"
+	for _, network := range []string{"tcp", "xhttp"} {
+		t.Run(network, func(t *testing.T) {
+			result, err := NewStashProducer().Produce([]Proxy{{
+				"name": "encrypted", "type": "vless", "network": network, "encryption": encryption,
+			}}, "internal", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			proxies := result.([]Proxy)
+			if len(proxies) != 1 || GetString(proxies[0], "encryption") != encryption {
+				t.Fatalf("unexpected Stash proxies: %#v", proxies)
+			}
+		})
+	}
+}
+
 func TestExpandNameserverPolicy(t *testing.T) {
 	p := NewStashProducer()
 

@@ -92,11 +92,6 @@ func (p *StashProducer) Produce(proxies []Proxy, outputType string, opts *Produc
 				shouldSkip = true
 				logger.Info("[Stash] 跳过非VLESS的xhttp节点", "name", GetString(proxy, "name"))
 
-			// vless encryption 必须为空或 none (JS 第 83-88 行)
-			case proxyType == "vless" && GetString(proxy, "encryption") != "" && GetString(proxy, "encryption") != "none":
-				shouldSkip = true
-				logger.Info("[Stash] 跳过VLESS节点(encryption必须为none)", "name", GetString(proxy, "name"), "encryption", GetString(proxy, "encryption"))
-
 			// ws + v2ray-http-upgrade 不支持 (JS 第 89-93 行)
 			case network == "ws" && GetBool(GetMap(proxy, "ws-opts"), "v2ray-http-upgrade"):
 				shouldSkip = true
