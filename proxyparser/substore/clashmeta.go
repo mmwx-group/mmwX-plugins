@@ -139,6 +139,15 @@ func (p *ClashMetaProducer) Produce(proxies []Proxy, outputType string, opts *Pr
 			}
 		}
 
+		// EasyTier 组网节点:写得不对的跳过(见 easytier.go);整理后的字段都是 mihomo 认的
+		if proxyType == "easytier" {
+			if et, err := NormalizeEasyTier(proxy); err == nil {
+				proxy = et
+			} else if !opts.IncludeUnsupportedProxy {
+				continue
+			}
+		}
+
 		filtered = append(filtered, proxy)
 	}
 
