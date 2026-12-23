@@ -1953,6 +1953,8 @@ func parseNaiveURL(uri string) (map[string]any, error) {
 		node["sni"] = safeDecodeURIComponent(sni)
 	}
 	if queryParams["uot"] == "1" {
+		// mihomo 要 udp 与 udp-over-tcp 都开才转 UDP
+		node["udp"] = true
 		node["udp-over-tcp"] = true
 	}
 	// HTTP 头（header=key:value → extra-headers，取自 proxy_provider_serve 实现）

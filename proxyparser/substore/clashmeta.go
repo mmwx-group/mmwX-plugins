@@ -105,8 +105,12 @@ func (p *ClashMetaProducer) Produce(proxies []Proxy, outputType string, opts *Pr
 				continue
 			}
 
-			// Skip juicity and naive (不被 ClashMeta 支持)
-			if proxyType == "juicity" || proxyType == "naive" {
+			// Skip juicity (不被 ClashMeta 支持)
+			if proxyType == "juicity" {
+				continue
+			}
+			// NaiveProxy:mihomo 认 https / quic / http 三种,其余写法跳过(见 naive.go)
+			if proxyType == "naive" && !supportsMihomoNaive(proxy) {
 				continue
 			}
 			// Surge 的 MASQUE 写法 mihomo 不认(上游 bcfdd10e)
@@ -206,6 +210,12 @@ func (p *ClashMetaProducer) Produce(proxies []Proxy, outputType string, opts *Pr
 			token := GetString(transformed, "token")
 			if token == "" && !IsPresent(transformed, "version") {
 				transformed["version"] = 5
+			}
+
+		case "naive":
+			// internal 是给 sing-box 等生成器的中间层,字段留给它们自己换
+			if outputType != "internal" {
+				normalizeNaiveForMihomo(transformed)
 			}
 
 		case "mieru":

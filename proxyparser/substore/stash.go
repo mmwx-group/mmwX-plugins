@@ -71,6 +71,11 @@ func (p *StashProducer) Produce(proxies []Proxy, outputType string, opts *Produc
 				logger.Info("[Stash] 跳过不支持的节点(类型/cipher/snell版本)",
 					"name", GetString(proxy, "name"), "type", proxyType)
 
+			// naive 只有 https / quic 两种
+			case proxyType == "naive" && naiveProtocol(proxy) != "https" && naiveProtocol(proxy) != "quic":
+				shouldSkip = true
+				logger.Info("[Stash] 跳过不支持的 naive 节点(protocol)", "name", GetString(proxy, "name"))
+
 			// SS v2ray-plugin 仅支持 websocket 模式 (JS 第 62-64 行)
 			case !stashSupportsSSV2rayPluginMode(proxy, "websocket"):
 				shouldSkip = true
@@ -125,6 +130,10 @@ func (p *StashProducer) Produce(proxies []Proxy, outputType string, opts *Produc
 			// 小写去空格, chacha20-ietf-poly1305 归一为 chacha20-poly1305,
 			// 仅保留 auto/aes-128-gcm/chacha20-poly1305/none, 其余回退 auto.
 			transformed["cipher"] = stashNormalizeVmessCipher(GetString(transformed, "cipher"))
+		}
+
+		if proxyType == "naive" {
+			normalizeNaiveForStash(transformed)
 		}
 
 		// TUIC transformations
@@ -966,6 +975,8 @@ func (p *StashProducer) isSupportedType(proxyType string) bool {
 		"mieru",
 		// MASQUE:上游 0dc202e7(2026-08-11)加入。同理,不在白名单会被静默丢掉。
 		"masque",
+		// NaiveProxy:Stash 5.2 起支持(stash.wiki/proxy-protocols/proxy-types)
+		"naive",
 	}
 
 	for _, t := range supportedTypes {

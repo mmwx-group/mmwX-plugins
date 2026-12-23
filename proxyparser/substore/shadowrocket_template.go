@@ -873,7 +873,7 @@ func (p *ShadowrocketTemplateProducer) transformProxies(proxies []Proxy, opts *P
 			if !srSupportsSnellVersion(proxy) || srSnellShadowTLSObfsConflict(proxy) {
 				continue
 			}
-			if proxyType == "mieru" || proxyType == "easytier" {
+			if proxyType == "mieru" || proxyType == "easytier" || proxyType == "naive" {
 				continue
 			}
 		}

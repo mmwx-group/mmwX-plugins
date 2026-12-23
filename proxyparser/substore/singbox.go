@@ -1911,14 +1911,22 @@ func (p *SingboxProducer) naiveParser(proxy Proxy) (map[string]interface{}, erro
 		parsed["insecure_concurrency"] = insecureConcurrency
 	}
 
-	if extraHeaders := GetMap(proxy, "extra-headers"); extraHeaders != nil {
+	if extraHeaders := parseNaiveHeaders(proxy["extra-headers"]); len(extraHeaders) > 0 {
 		parsed["extra_headers"] = extraHeaders
 	}
 
-	if GetBool(proxy, "quic") {
+	switch naiveProtocol(proxy) {
+	case "https":
+	case "quic":
 		parsed["quic"] = true
+	default:
+		return nil, fmt.Errorf("platform sing-box does not support NaiveProxy protocol %s", naiveProtocol(proxy))
 	}
-	if qcc := GetString(proxy, "quic-congestion-control"); qcc != "" {
+	qcc := GetString(proxy, "quic-congestion-control")
+	if qcc == "" {
+		qcc = GetString(proxy, "congestion-controller")
+	}
+	if qcc != "" {
 		parsed["quic_congestion_control"] = qcc
 	}
 
@@ -1931,12 +1939,17 @@ func (p *SingboxProducer) naiveParser(proxy Proxy) (map[string]interface{}, erro
 	if err := p.tlsParser(proxy, parsed); err != nil {
 		return nil, err
 	}
-	p.smuxParser(proxy, parsed)
 	p.ipVersionParser(proxy, parsed)
 
-	// naive doesn't support tls.insecure
+	// naive 出站用 Chromium 的网络栈,TLS 只认 server_name、证书与 ECH;别的字段写了,sing-box 整份配置起不来
 	if tls, ok := parsed["tls"].(map[string]interface{}); ok {
-		delete(tls, "insecure")
+		for key := range tls {
+			switch key {
+			case "enabled", "server_name", "certificate", "certificate_path", "certificate_public_key_sha256", "ech":
+			default:
+				delete(tls, key)
+			}
+		}
 	}
 
 	return parsed, nil

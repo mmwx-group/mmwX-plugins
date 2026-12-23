@@ -25,6 +25,7 @@ func TestUnsupportedProtocolsMatchProducers(t *testing.T) {
 		"snell":     {"psk": "p", "version": 4},
 		"mieru":     {"username": "u", "password": "p", "transport": "TCP"},
 		"miu":       {"psk": "p", "sni": "a.com", "tls": true},
+		"naive":     {"username": "u", "password": "p", "sni": "a.com", "udp-over-tcp": true},
 		"wireguard": {"private-key": key, "public-key": key, "ip": "10.0.0.2", "allowed-ips": []interface{}{"0.0.0.0/0"}},
 		"ssh":       {"username": "u", "password": "p"},
 		"socks5":    {"username": "u", "password": "p"},
