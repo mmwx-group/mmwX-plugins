@@ -421,7 +421,7 @@ func (p *ClashMetaProducer) Produce(proxies []Proxy, outputType string, opts *Pr
 			"trojan": true, "tuic": true, "hysteria": true,
 			"hysteria2": true, "juicity": true, "anytls": true,
 			"naive": true, "trusttunnel": true, "masque": true,
-			"shadowquic": true,
+			"shadowquic": true, "xwan": true,
 		}
 		// Trojan gRPC h2c 保留 tls: false(带 include-unsupported-proxy 输出时才会走到这里)
 		if deleteTLSTypes[proxyType] && !isTrojanGrpcH2c(transformed) {

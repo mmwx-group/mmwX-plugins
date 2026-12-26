@@ -16,7 +16,7 @@ import (
 // Tailscale / EasyTier 是组网节点,不在此列;不在表里的 type 一律不受影响。
 var DeliverableProtocols = []string{
 	"ss", "ssr", "vmess", "vless", "trojan", "hysteria2", "tuic", "anytls",
-	"snell", "mieru", "miu", "naive", "wireguard", "ssh", "socks5", "http",
+	"snell", "mieru", "miu", "naive", "xwan", "wireguard", "ssh", "socks5", "http",
 }
 
 // DeliverableClients 可以选择协议的客户端。clash 指 mihomo 系(Clash Verge、FlClash 等)。
@@ -27,14 +27,14 @@ var DeliverableClients = []string{
 // unsupportedProtocols 客户端不认的协议:对应的 producer 遇到会跳过(测试逐格核对)。
 // meowx 与 clash 拿的是原样 YAML、不经 producer,不在这里判断。
 var unsupportedProtocols = map[string][]string{
-	"stash":        {"miu"},
-	"shadowrocket": {"naive"},
-	"surge":        {"ssr", "mieru", "miu", "naive", "wireguard"},
-	"loon":         {"tuic", "miu", "naive", "ssh"},
-	"qx":           {"tuic", "snell", "miu", "naive", "wireguard", "ssh"},
-	"egern":        {"mieru", "miu", "naive"},
-	"surfboard":    {"ssr", "mieru", "miu", "naive", "wireguard", "ssh"},
-	"sing-box":     {"ssr", "mieru", "miu"},
+	"stash":        {"miu", "xwan"},
+	"shadowrocket": {"naive", "xwan"},
+	"surge":        {"ssr", "mieru", "miu", "naive", "xwan", "wireguard"},
+	"loon":         {"tuic", "miu", "naive", "xwan", "ssh"},
+	"qx":           {"tuic", "snell", "miu", "naive", "xwan", "wireguard", "ssh"},
+	"egern":        {"mieru", "miu", "naive", "xwan"},
+	"surfboard":    {"ssr", "mieru", "miu", "naive", "xwan", "wireguard", "ssh"},
+	"sing-box":     {"ssr", "mieru", "miu", "xwan"},
 	"v2ray":        {"snell"},
 }
 

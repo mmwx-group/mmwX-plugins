@@ -141,7 +141,7 @@ func shouldApplyTlsSniFallback(node map[string]any) bool {
 	}
 	t, _ := node["type"].(string)
 	switch t {
-	case "trojan", "hysteria", "hysteria2", "tuic", "anytls", "miu":
+	case "trojan", "hysteria", "hysteria2", "tuic", "anytls", "miu", "xwan":
 		return true
 	default:
 		return false
@@ -1280,7 +1280,10 @@ func parseHysteria2URL(uri string) (map[string]any, error) {
 	return parseHysteriaGeneric(uri, "hysteria2")
 }
 
-// parseHysteriaGeneric parses hysteria or hysteria2 URL
+// parseXwanURL parses xwan:// URL —— 妙妙屋自有协议(MeowX / meowC 客户端与 fork 的 xray、mihomo 支持),写法与 hysteria2:// 相同。
+func parseXwanURL(uri string) (map[string]any, error) { return parseHysteriaGeneric(uri, "xwan") }
+
+// parseHysteriaGeneric parses hysteria, hysteria2 or xwan URL
 func parseHysteriaGeneric(uri string, protocol string) (map[string]any, error) {
 	content := strings.TrimPrefix(uri, protocol+"://")
 	name := protocol + " Node"
@@ -2255,6 +2258,8 @@ func Parse(uri string) (map[string]any, error) {
 		return parseAnytlsURL(uri)
 	case strings.HasPrefix(uri, "miu://"):
 		return parseMiuURL(uri)
+	case strings.HasPrefix(uri, "xwan://"):
+		return parseXwanURL(uri)
 	case strings.HasPrefix(uri, "wireguard://"), strings.HasPrefix(uri, "wg://"):
 		return parseWireGuardURL(uri)
 	case strings.HasPrefix(uri, "http://"), strings.HasPrefix(uri, "https://"):

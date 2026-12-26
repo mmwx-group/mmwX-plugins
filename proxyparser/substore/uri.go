@@ -327,7 +327,7 @@ func (p *URIProducer) Produce(proxies []Proxy, outputType string, opts *ProduceO
 			uri, err = p.encodeShadowsocks(proxy)
 		case "ssr":
 			uri, err = p.encodeShadowsocksR(proxy)
-		case "hysteria2":
+		case "hysteria2", "xwan":
 			uri, err = p.encodeHysteria2(proxy)
 		case "hysteria":
 			uri, err = p.encodeHysteria(proxy)
@@ -1096,7 +1096,7 @@ func (p *URIProducer) encodeShadowsocksR(proxy Proxy) (string, error) {
 	return "ssr://" + std(main+q.String()), nil
 }
 
-// encodeHysteria2 encodes Hysteria2 proxy to hysteria2:// URI (aligned to JS uri.js case 'hysteria2')
+// encodeHysteria2 encodes Hysteria2 proxy to hysteria2:// URI, and xwan to xwan:// with the same parameters (aligned to JS uri.js case 'hysteria2')
 // 对齐要点: 按 JS 顺序手动拼接 query; sni 取 proxy.sni(经 preprocess 已含 servername);
 // password 用 encodeURIComponent。
 // 有意偏离: JS 不输出 alpn / udp 参数; 此处亦不输出以保持一致。
@@ -1147,8 +1147,8 @@ func (p *URIProducer) encodeHysteria2(proxy Proxy) (string, error) {
 		ps = append(ps, "fm="+uriEncodeComponent(fm))
 	}
 
-	uri := fmt.Sprintf("hysteria2://%s@%s:%d?%s#%s",
-		uriEncodeUserInfo(password), server, port, strings.Join(ps, "&"), uriEncodeComponent(name))
+	uri := fmt.Sprintf("%s://%s@%s:%d?%s#%s",
+		GetString(proxy, "type"), uriEncodeUserInfo(password), server, port, strings.Join(ps, "&"), uriEncodeComponent(name))
 	return uri, nil
 }
 

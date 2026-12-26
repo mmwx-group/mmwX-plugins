@@ -173,7 +173,7 @@ func (p *ShadowrocketProducer) Produce(proxies []Proxy, outputType string, opts 
 			if proxyType == "tailscale" || proxyType == "sudoku" || proxyType == "naive" ||
 				proxyType == "openvpn" || proxyType == "gost-relay" ||
 				proxyType == "shadowquic" || proxyType == "zerotier" ||
-				proxyType == "masque-surge" || proxyType == "easytier" {
+				proxyType == "masque-surge" || proxyType == "easytier" || proxyType == "xwan" {
 				continue
 			}
 			// JS: network==='xhttp' 仅告警保留(VLESS XHTTP 结构复杂, Shadowrocket 可能无法完全兼容)
